@@ -59,6 +59,7 @@ const SESSION_LAUNCH_METHODS = new Set([
   "thread/resume",
   "thread/fork",
   "turn/start",
+  "turn/steer",
   "model/list",
 ]);
 
@@ -119,8 +120,16 @@ export async function rewriteBridgeRequestLine(
   const hasNestedOptions = SESSION_LAUNCH_METHODS.has(method) && isRecord(params["options"]);
   const optionsContainer = hasNestedOptions ? { ...(params["options"] as Record<string, unknown>) } : null;
   if (optionsContainer && optionsContainer["permissionMode"] === "auto") {
-    // ACP-мост BB поддерживает только "accept-edits" и "full" (режим "auto" у самого agy выставляет наш прокси).
+    // ACP-мост BB поддерживает только "accept-edits" (approvalReviewer: "user") и "full".
     optionsContainer["permissionMode"] = "accept-edits";
+    optionsContainer["permissionScope"] = "workspace";
+    optionsContainer["approvalReviewer"] = "user";
+    if (
+      optionsContainer["permissionEscalation"] !== "ask" &&
+      optionsContainer["permissionEscalation"] !== "deny"
+    ) {
+      optionsContainer["permissionEscalation"] = "ask";
+    }
   }
   const rawProviderOptions = hasNestedOptions
     ? optionsContainer?.["providerOptions"]
