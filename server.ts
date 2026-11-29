@@ -17,6 +17,7 @@ import {
 } from "./src/pool/oauth.js";
 import { AntigravityRelayHub } from "./src/pool/relay.js";
 import { AntigravityAccountPool, POOL_MIGRATIONS } from "./src/pool/store.js";
+import { registerAntigravityPoolUsageSource } from "./src/pool/usage-rpc.js";
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
@@ -163,6 +164,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.http.route("POST", "/relay", (c) => relayHub.handleRelay(c.req.raw), { auth: "none" });
   bb.http.route("GET", "/usage", (c) => relayHub.handleUsage(c.req.raw), { auth: "none" });
+  registerAntigravityPoolUsageSource(bb, pool);
 
   bb.background.schedule("pool-quota-refresh", "*/5 * * * *", async () => {
     if (!currentSettings.poolRoutingEnabled) return;

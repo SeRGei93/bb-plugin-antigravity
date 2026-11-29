@@ -197,7 +197,14 @@ describe("Antigravity Provider Bridge & Conformance", () => {
       jsonrpc: "2.0",
       id: 2,
       method: "provider/health",
-      params: { providerOptions: {} },
+      params: {
+        envVars: {
+          BB_AGY_RELAY_URL: "http://127.0.0.1:57646/api/v1/plugins/antigravity/http/relay",
+          BB_AGY_USAGE_URL: "http://127.0.0.1:57646/api/v1/plugins/antigravity/http/usage",
+          BB_AGY_HUB_TOKEN: "agyhub_test_token_123456",
+        },
+        providerOptions: {},
+      },
     });
     const rewrittenHealth = JSON.parse(
       await rewriteBridgeRequestLine(healthLine, {
@@ -206,10 +213,17 @@ describe("Antigravity Provider Bridge & Conformance", () => {
         resolveExecutable: async () => "/usr/local/bin/agy",
       }),
     ) as {
-      params: { providerOptions: { acpLaunchSpec: { command: string; args: string[] } } };
+      params: {
+        providerOptions: {
+          acpLaunchSpec: { command: string; args: string[]; env: Record<string, string> };
+        };
+      };
     };
     expect(rewrittenHealth.params.providerOptions.acpLaunchSpec.command).toBe("/usr/local/bin/agy");
     expect(rewrittenHealth.params.providerOptions.acpLaunchSpec.args).toEqual(["acp"]);
+    expect(rewrittenHealth.params.providerOptions.acpLaunchSpec.env["BB_AGY_USAGE_URL"]).toContain(
+      "/api/v1/plugins/antigravity/http/usage",
+    );
   });
 
   it("проходит канонический набор проверок runBridgeConformance через реальный прокси", async () => {

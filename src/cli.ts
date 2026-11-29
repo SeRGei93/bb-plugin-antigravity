@@ -182,6 +182,18 @@ export function buildAntigravityCli(deps: AntigravityCliDeps) {
           );
 
           if (input.options.json) {
+            const agg =
+              accounts.length > 0
+                ? deps.pool.buildAggregatedUsageResult(cfg.switchThresholdPercent)
+                : null;
+            const mergedUsage =
+              agg && agg.supported && agg.usage.status === "ok"
+                ? {
+                    status: "ok" as const,
+                    planLabel: agg.usage.planLabel,
+                    windows: agg.usage.windows,
+                  }
+                : result.usage;
             return {
               exitCode: 0,
               stdout: JSON.stringify({
@@ -192,6 +204,7 @@ export function buildAntigravityCli(deps: AntigravityCliDeps) {
                 hostId: target.hostId,
                 hostName: target.hostName,
                 ...result,
+                usage: mergedUsage,
               }),
             };
           }

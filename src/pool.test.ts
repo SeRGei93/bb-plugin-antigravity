@@ -20,6 +20,10 @@ import {
   POOL_MIGRATIONS,
   type SecretStateStorage,
 } from "./pool/store.js";
+import {
+  antigravityUsageSourceContract,
+  formatPooledAccountResourceUsage,
+} from "./pool/usage-rpc.js";
 import { materializeRuntime } from "./runtime/materialize.js";
 
 function createInMemoryPool(options?: {
@@ -346,6 +350,43 @@ describe("Antigravity Server Relay & Account Pooler", () => {
     } finally {
       localBridge.close();
       serverHttp.close();
+    }
+  });
+
+  it("формирует ресурс provider-usage.v1 для Settings → Usage с окнами five-hour и weekly", async () => {
+    const { pool } = createInMemoryPool();
+    const acc = await pool.addOrUpdateOAuthAccount({
+      label: "Main",
+      priority: 10,
+      email: "user@example.com",
+      project: "aicode-consumers",
+      tierId: "g1-ultra-lite-tier",
+      tierLabel: "Google AI Ultra",
+      quota: {
+        gemini5h: { usedPercent: 12, resetsAt: "2026-12-01T00:00:00Z" },
+        geminiWeekly: { usedPercent: 45, resetsAt: "2026-12-05T00:00:00Z" },
+        claude5h: { usedPercent: 0, resetsAt: null },
+        claudeWeekly: { usedPercent: 5, resetsAt: "2026-12-05T00:00:00Z" },
+        observedAt: 1795952000000,
+      },
+      accessToken: "tok",
+      refreshToken: "ref",
+      expiresAt: Date.now() + 3600_000,
+      oauthClient: TEST_OAUTH_CLIENT,
+    });
+
+    const formatted = formatPooledAccountResourceUsage(acc);
+    const parsed = antigravityUsageSourceContract["provider-usage.v1.getResource"].output.safeParse(formatted);
+    expect(parsed.success).toBe(true);
+    expect(formatted.usage.status).toBe("ok");
+    if (formatted.usage.status === "ok") {
+      expect(formatted.usage.planLabel).toBe("Google AI Ultra");
+      expect(formatted.usage.windows.map((w) => w.kind)).toEqual([
+        "five-hour",
+        "weekly",
+        "five-hour",
+        "weekly",
+      ]);
     }
   });
 });

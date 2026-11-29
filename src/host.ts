@@ -54,6 +54,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function toStringRecord(value: unknown): Record<string, string> {
+  if (!isRecord(value)) return {};
+  const out: Record<string, string> = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (typeof val === "string") out[key] = val;
+  }
+  return out;
+}
+
 const SESSION_LAUNCH_METHODS = new Set([
   "thread/start",
   "thread/resume",
@@ -166,11 +175,23 @@ export async function rewriteBridgeRequestLine(
   const resolveExec = options?.resolveExecutable ?? ((explicit) => resolveAgyExecutable(explicit, options?.homeDir));
   const resolvedAgy = await resolveExec(settings.agyExecutable);
 
+  const requestEnvVars = isRecord(optionsContainer?.["envVars"])
+    ? toStringRecord(optionsContainer["envVars"])
+    : isRecord(params["envVars"])
+      ? toStringRecord(params["envVars"])
+      : {};
+
   const baseLaunch = isRecord(providerOptions["acpLaunchSpec"])
     ? { ...providerOptions["acpLaunchSpec"] }
     : { displayName: "Antigravity", command: "agy", args: ["acp"], env: {} };
-  const baseEnv = isRecord(baseLaunch["env"]) ? { ...(baseLaunch["env"] as Record<string, string>) } : {};
-  lastContributedEnv = baseEnv;
+  const launchEnv = isRecord(baseLaunch["env"]) ? toStringRecord(baseLaunch["env"]) : {};
+  const baseEnv: Record<string, string> = {
+    ...launchEnv,
+    ...requestEnvVars,
+  };
+  if (Object.keys(baseEnv).length > 0) {
+    lastContributedEnv = baseEnv;
+  }
 
   if (DIRECT_AGY_METHODS.has(method) || !settings.useProxy || !resolvedAgy) {
     providerOptions["acpDialect"] = ANTIGRAVITY_DIALECT_ID;
