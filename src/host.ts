@@ -118,6 +118,10 @@ export async function rewriteBridgeRequestLine(
   const params = msg["params"];
   const hasNestedOptions = SESSION_LAUNCH_METHODS.has(method) && isRecord(params["options"]);
   const optionsContainer = hasNestedOptions ? { ...(params["options"] as Record<string, unknown>) } : null;
+  if (optionsContainer && optionsContainer["permissionMode"] === "auto") {
+    // ACP-мост BB поддерживает только "accept-edits" и "full" (режим "auto" у самого agy выставляет наш прокси).
+    optionsContainer["permissionMode"] = "accept-edits";
+  }
   const rawProviderOptions = hasNestedOptions
     ? optionsContainer?.["providerOptions"]
     : params["providerOptions"];

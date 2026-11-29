@@ -148,6 +148,7 @@ describe("Antigravity Provider Bridge & Conformance", () => {
       params: {
         cwd: workspaceDir,
         options: {
+          permissionMode: "auto",
           providerOptions: {
             antigravitySettings: {
               useProxy: true,
@@ -169,6 +170,7 @@ describe("Antigravity Provider Bridge & Conformance", () => {
     ) as {
       params: {
         options: {
+          permissionMode: string;
           providerOptions: {
             acpDialect: string;
             acpLaunchSpec: { command: string; args: string[]; env: Record<string, string> };
@@ -177,6 +179,7 @@ describe("Antigravity Provider Bridge & Conformance", () => {
       };
     };
 
+    expect(rewrittenStart.params.options.permissionMode).toBe("accept-edits");
     expect(rewrittenStart.params.options.providerOptions.acpDialect).toBe("antigravity");
     expect(rewrittenStart.params.options.providerOptions.acpLaunchSpec.command).toBe(process.execPath);
     expect(rewrittenStart.params.options.providerOptions.acpLaunchSpec.args.slice(1)).toEqual([

@@ -244,7 +244,7 @@ export default async function plugin(bb: BbPluginApi) {
       supportsManualCompaction: false,
       supportsThreadArchive: false,
       supportsThreadRename: false,
-      permissionModes: ["accept-edits", "auto", "full"],
+      permissionModes: ["accept-edits", "full"],
       reasoningLevels: ["low", "medium", "high", "xhigh"],
     },
     reasoningLevels: [
