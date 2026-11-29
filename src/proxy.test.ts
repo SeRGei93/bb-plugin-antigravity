@@ -39,6 +39,24 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     });
     return;
   }
+  if (msg.method === 'session/resume') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        configOptions: [
+          {
+            id: 'mode',
+            category: 'mode',
+            type: 'select',
+            currentValue: mode,
+            options: [{ value: 'default' }, { value: 'accept-edits' }, { value: 'auto' }, { value: 'plan' }],
+          },
+        ],
+      },
+    });
+    return;
+  }
   if (msg.method === 'session/set_mode') {
     mode = msg.params.modeId;
     send({ jsonrpc: '2.0', id: msg.id, result: {} });
@@ -89,7 +107,99 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       }, 250);
       return;
     }
+    if (scenario === 'resume-and-check-ui') {
+      send({
+        jsonrpc: '2.0',
+        id: 'perm-ui-1',
+        method: 'session/request_permission',
+        params: {
+          sessionId: sid,
+          toolCall: {
+            toolCallId: 'tc-ui',
+            title: 'Call check_ui',
+            kind: 'other',
+            rawInput: { language: 'ui', spec: 'Card("Demo", [])', toolSummary: 'Validate UI block' },
+          },
+          options: [
+            { optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+            { optionId: 'allow', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+      });
+      send({
+        jsonrpc: '2.0',
+        id: 'perm-edit-1',
+        method: 'session/request_permission',
+        params: {
+          sessionId: sid,
+          toolCall: {
+            toolCallId: 'tc-edit',
+            title: 'Edit README.md',
+            kind: 'edit',
+            rawInput: { Path: process.env.RESUME_EXPECTED_EDIT_PATH, Content: '# Updated' },
+          },
+          options: [
+            { optionId: 'allow', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject', name: 'Deny', kind: 'reject_once' },
+          ],
+        },
+      });
+      globalThis.__pendingPromptId = msg.id;
+      globalThis.__pendingSid = sid;
+      globalThis.__permAnswers = [];
+      return;
+    }
+    if (scenario === 'denied-tool-abort') {
+      const now = new Date().toISOString();
+      writeSteps(sid, [
+        {
+          step_index: 85,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: now,
+          tool_calls: [{ name: 'run_command', args: {} }, { name: 'mcp_bb-bridge_check_ui', args: {} }],
+        },
+        { step_index: 86, type: 'GENERIC', status: 'DONE', created_at: now, content: 'Command exited with code 1.' },
+        {
+          step_index: 87,
+          type: 'GENERIC',
+          status: 'ERROR',
+          created_at: now,
+          error: 'permission check failed for mcp "bb-bridge/check_ui": user denied permission for mcp(bb-bridge/check_ui)',
+          content: 'Encountered error in step execution: permission check failed for mcp "bb-bridge/check_ui": user denied permission for mcp(bb-bridge/check_ui)',
+        },
+      ]);
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (scenario === 'stalled-step-no-bg') {
+      const now = new Date().toISOString();
+      writeSteps(sid, [
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: now, tool_calls: [{ name: 'read_file', args: {} }] },
+        { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: now, content: 'file content' },
+      ]);
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
     send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+  if (msg.method === undefined && (msg.id === 'perm-ui-1' || msg.id === 'perm-edit-1')) {
+    globalThis.__permAnswers.push({ id: msg.id, mode, optionId: msg.result?.outcome?.optionId });
+    if (globalThis.__permAnswers.length === 2) {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: globalThis.__pendingSid,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: JSON.stringify(globalThis.__permAnswers) },
+          },
+        },
+      });
+      send({ jsonrpc: '2.0', id: globalThis.__pendingPromptId, result: { stopReason: 'end_turn' } });
+    }
   }
 });
 `;
@@ -129,6 +239,8 @@ describe("Встроенный agy-acp-proxy и хук субагентов", ()
           FAKE_SCENARIO: scenario,
           AGY_BRAIN_DIR: brainDir,
           AGY_PROXY_SOCK_DIR: sockDir,
+          AGY_PROXY_LIVE_MODES_DIR: join(dir, "live-modes"),
+          AGY_PROXY_BB_THREAD_ID: "test-thr",
           AGY_PROXY_LOG: join(dir, "proxy.log"),
           AGY_PROXY_POLL_SEC: "0.08",
           AGY_PROXY_SETTLE_SEC: "0.08",
@@ -203,22 +315,40 @@ describe("Встроенный agy-acp-proxy и хук субагентов", ()
     c.close();
   });
 
-  it("переводит сессию в auto, обновляя modes и configOptions, и скрывает внутренний set_mode", async () => {
+  it("переводит сессию в auto, вырезает дублирующий селектор mode из ответа клиенту и не сбивает Full access вызовом set_mode(auto)", async () => {
     const c = startTestClient("mode");
     c.send({ id: 2, method: "session/new", params: { cwd: "/tmp", mcpServers: [] } });
     const opened = (await c.until((m) => m["id"] === 2)) as {
       result: {
-        modes: { currentModeId: string };
+        modes?: unknown;
         configOptions: Array<{ id: string; currentValue: string }>;
       };
     };
-    expect(opened.result.modes.currentModeId).toBe("auto");
-    expect(opened.result.configOptions[0]?.currentValue).toBe("auto");
+    expect(opened.result.modes).toBeUndefined();
+    expect(opened.result.configOptions).toEqual([]);
 
     c.send({ id: 3, method: "session/prompt", params: { sessionId: "s1", prompt: [] } });
     await c.until((m) => m["id"] === 3 && Boolean(m["result"]));
     expect(c.texts()).toEqual(["mode:auto"]);
     c.close();
+
+    // В режиме Full access (--dangerously-skip-permissions) прокси НЕ должен слать set_mode("auto"),
+    // иначе agy сбрасывает турбо-режим и возвращает песочницу Seatbelt
+    const cFull = startTestClient("mode", { AGY_PROXY_INIT_PERM_MODE: "full" });
+    cFull.send({ id: 2, method: "session/new", params: { cwd: "/tmp", mcpServers: [] } });
+    const openedFull = (await cFull.until((m) => m["id"] === 2)) as {
+      result: {
+        modes?: unknown;
+        configOptions: Array<{ id: string; currentValue: string }>;
+      };
+    };
+    expect(openedFull.result.modes).toBeUndefined();
+    expect(openedFull.result.configOptions).toEqual([]);
+
+    cFull.send({ id: 3, method: "session/prompt", params: { sessionId: "s1", prompt: [] } });
+    await cFull.until((m) => m["id"] === 3 && Boolean(m["result"]));
+    expect(cFull.texts()).toEqual(["mode:default"]);
+    cFull.close();
   });
 
   it("автоматически восстанавливает ход после протухания OAuth 401", async () => {
@@ -396,5 +526,116 @@ describe("Встроенный agy-acp-proxy и хук субагентов", ()
         },
       }),
     ).toEqual({ autoApprove: true, preferAlways: true, reason: "full-access" });
+
+    // 4. Встроенные MCP-тулы bb-bridge авто-одобряются и в auto, и в accept-edits, а чужие MCP-тулы — нет
+    expect(
+      policy.decidePermissionRequest({
+        mode: "accept-edits",
+        sessionCwd: cwd,
+        params: {
+          toolCall: {
+            title: "Run mcp_bb-bridge_check_ui",
+            kind: "other",
+            rawInput: { language: "ui", spec: 'Card("Test", [])', toolSummary: "Check UI" },
+          },
+        },
+      }),
+    ).toEqual({ autoApprove: true, preferAlways: true, reason: "bb-bridge-mcp" });
+
+    expect(
+      policy.decidePermissionRequest({
+        mode: "auto",
+        sessionCwd: cwd,
+        params: {
+          toolCall: {
+            title: "Run mcp_github_delete_repository",
+            kind: "other",
+            rawInput: { repo: "org/test" },
+          },
+        },
+      }),
+    ).toEqual({ autoApprove: false, preferAlways: false, reason: "unclassified-tool" });
+  });
+
+  it("при session/resume сохраняет новый cwd, переключает режим в auto и авто-одобряет динамические тулы bb-bridge без похода в клиент", async () => {
+    const wsDir = makeTmp();
+    const toolsFile = join(wsDir, "bb-dynamic-tools.json");
+    writeFileSync(
+      toolsFile,
+      JSON.stringify([
+        { name: "check_ui", description: "Check UI block" },
+        { name: "ui_examples", description: "Get UI examples" },
+      ]),
+      "utf8",
+    );
+
+    const c = startTestClient("resume-and-check-ui", {
+      RESUME_EXPECTED_EDIT_PATH: join(wsDir, "README.md"),
+    });
+
+    c.send({
+      id: 2,
+      method: "session/resume",
+      params: {
+        sessionId: "s-resumed",
+        cwd: wsDir,
+        mcpServers: [
+          {
+            name: "bb-bridge",
+            command: process.execPath,
+            args: ["--mcp-stdio"],
+            env: [{ name: "BB_ACP_DYNAMIC_TOOLS_FILE", value: toolsFile }],
+          },
+        ],
+      },
+    });
+
+    const resumed = (await c.until((m) => m["id"] === 2)) as {
+      result: { modes?: unknown; configOptions: Array<{ id: string; currentValue: string }> };
+    };
+    expect(resumed.result.modes).toBeUndefined();
+    expect(resumed.result.configOptions).toEqual([]);
+
+    c.send({
+      id: 3,
+      method: "session/prompt",
+      params: { sessionId: "s-resumed", prompt: [{ type: "text", text: "go" }] },
+    });
+    await c.until((m) => m["id"] === 3 && Boolean(m["result"]));
+
+    // Ни один из двух запросов не должен был уйти клиенту как session/request_permission
+    const forwardedToClient = c.seen.filter((m) => m["method"] === "session/request_permission");
+    expect(forwardedToClient).toEqual([]);
+
+    const answers = JSON.parse(c.texts()[0]!) as Array<{ id: string; mode: string; optionId: string }>;
+    expect(answers).toEqual([
+      { id: "perm-ui-1", mode: "auto", optionId: "allow_always" },
+      { id: "perm-edit-1", mode: "auto", optionId: "allow" },
+    ]);
+    c.close();
+  });
+
+  it("не зависает в hold() после CancelCascadeInvocation (GENERIC со status=ERROR при отказе в праве)", async () => {
+    const startedAt = Date.now();
+    const c = startTestClient("denied-tool-abort", {
+      AGY_PROXY_IDLE_SEC: "60",
+      AGY_PROXY_STEP_IDLE_SEC: "60",
+    });
+    c.send({ id: 3, method: "session/prompt", params: { sessionId: "s1", prompt: [] } });
+    await c.until((m) => m["id"] === 3 && Boolean(m["result"]));
+    expect(Date.now() - startedAt).toBeLessThan(3000);
+    c.close();
+  });
+
+  it("страховочный AGY_PROXY_STEP_IDLE_SEC отпускает ход без фоновых задач быстрее общего idleHoldMs", async () => {
+    const startedAt = Date.now();
+    const c = startTestClient("stalled-step-no-bg", {
+      AGY_PROXY_IDLE_SEC: "60",
+      AGY_PROXY_STEP_IDLE_SEC: "0.25",
+    });
+    c.send({ id: 3, method: "session/prompt", params: { sessionId: "s1", prompt: [] } });
+    await c.until((m) => m["id"] === 3 && Boolean(m["result"]));
+    expect(Date.now() - startedAt).toBeLessThan(3000);
+    c.close();
   });
 });

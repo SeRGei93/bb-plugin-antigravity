@@ -7,7 +7,12 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { busyReasons, rootOf, stepCount } from './activity.mjs';
 import { listen } from './permission.mjs';
-import { decidePermissionRequest, pickAllowOptionId, readLivePermissionMode } from './policy.mjs';
+import {
+  decidePermissionRequest,
+  extractBbBridgeToolNames,
+  pickAllowOptionId,
+  readLivePermissionMode,
+} from './policy.mjs';
 import { normalizePrompt } from './prompt-images.mjs';
 
 const AUTH_401_RE = /^\\s*⚠\\s*UNAUTHENTICATED\\s*\\(code\\s+401\\):/;
@@ -22,7 +27,7 @@ const CONTINUE_PROMPT = [
 export function startProxy(opts) {
   const {
     command, args, brainDir, logFile, pollMs = 2000, quietMs = 5000,
-    idleHoldMs = 15 * 60_000, maxHoldMs = 4 * 60 * 60_000, settleMs = 1000,
+    idleHoldMs = 15 * 60_000, stepIdleHoldMs = 60_000, maxHoldMs = 4 * 60 * 60_000, settleMs = 1000,
     defaultMode = 'auto', initialPermissionMode = 'auto', liveModesDir = '', bbThreadId = '',
     maxAuthRetries = 2, authRetryMs = 2000, sockDir, extraEnv = {},
     onSessionActive, onExit, input = process.stdin, output = process.stdout,
@@ -48,6 +53,7 @@ export function startProxy(opts) {
   const turns = new Map();
   const sessionOpen = new Map();
   const sessionCwds = new Map();
+  const sessionMcpTools = new Map();
   const sessionAvailableModes = new Map();
   const sessionAppliedMode = new Map();
   const ownIds = new Set();
@@ -67,8 +73,16 @@ export function startProxy(opts) {
     if (!defaultMode) return '';
     if (defaultMode === 'plan') return 'plan';
     const perm = currentPermissionMode();
+    // В режиме Full access agy запущен с --dangerously-skip-permissions (или всё авто-одобряет прокси):
+    // отправка session/set_mode('auto') сбила бы турбо-режим и вернула песочницу Seatbelt.
+    if (perm === 'full') return '';
     if (perm === 'accept-edits') return 'accept-edits';
     return defaultMode;
+  }
+
+  function stripModeConfigOptions(configOptions) {
+    if (!Array.isArray(configOptions)) return configOptions;
+    return configOptions.filter((opt) => !(opt?.id === 'mode' || opt?.category === 'mode'));
   }
 
   function syncLiveModeToAgent() {
@@ -183,12 +197,23 @@ export function startProxy(opts) {
       turn.fatalError = null;
     }
 
+    if (u.sessionUpdate === 'current_mode_update') return false;
+    if (u.sessionUpdate === 'config_option_update' && Array.isArray(u.configOptions)) {
+      msg.params = {
+        ...params,
+        update: { ...u, configOptions: stripModeConfigOptions(u.configOptions) },
+      };
+      return true;
+    }
+
     if (u.sessionUpdate !== 'tool_call' && u.sessionUpdate !== 'tool_call_update') return true;
     if (u.toolCallId) {
       const prev = metaOf(sid).get(u.toolCallId);
       metaOf(sid).set(u.toolCallId, {
         title: u.title ?? prev?.title,
+        name: u.name ?? prev?.name,
         kind: u.kind ?? prev?.kind,
+        rawKind: u.rawKind ?? prev?.rawKind,
         rawInput: u.rawInput ?? u.args ?? prev?.rawInput,
       });
     }
@@ -240,45 +265,72 @@ export function startProxy(opts) {
       }
       if (text !== h.lastReasons) log(\`сессия \${sid}: ждём — \${text || 'тишины'}\`);
       h.lastReasons = text;
+      const onlyUnsettledStep =
+        reasons.length > 0 && reasons.every((r) => r.endsWith(': шаг не завершён'));
       if (Date.now() - h.startedAt > maxHoldMs) return release(sid, 'предел ожидания');
+      if (onlyUnsettledStep && Date.now() - h.lastActivity > stepIdleHoldMs) {
+        return release(sid, 'шаг без фоновых задач замер');
+      }
       if (Date.now() - h.lastActivity > idleHoldMs) return release(sid, 'простой в ожидании');
       if (!reasons.length && Date.now() - h.lastActivity >= quietMs) release(sid, 'фоновая работа закончена');
     }, pollMs);
+  }
+
+  function sanitizeSessionResult(msg) {
+    if (!msg?.result || typeof msg.result !== 'object') return msg;
+    const { modes: _modes, ...restResult } = msg.result;
+    const nextConfigOptions = stripModeConfigOptions(restResult.configOptions);
+    return {
+      ...msg,
+      result: {
+        ...restResult,
+        ...(nextConfigOptions !== undefined ? { configOptions: nextConfigOptions } : {}),
+      },
+    };
   }
 
   function applyDefaultMode(msg) {
     const opened = sessionOpen.get(msg.id);
     sessionOpen.delete(msg.id);
     const sid = msg.result?.sessionId ?? opened?.sid;
-    if (sid && opened?.cwd) sessionCwds.set(sid, opened.cwd);
     if (sid && !msg.error) {
+      if (opened?.cwd) sessionCwds.set(sid, opened.cwd);
+      if (opened?.mcpTools?.length) sessionMcpTools.set(sid, opened.mcpTools);
       sessions.add(sid);
       onSessionActive?.(sid);
     }
-    const targetMode = desiredAgyModeForPermission();
-    if (!targetMode) return msg;
+    if (!sid || msg.error) return msg;
+
     const modes = msg.result?.modes;
-    if (sid && Array.isArray(modes?.availableModes)) {
-      sessionAvailableModes.set(sid, modes.availableModes);
+    const modeOpt = Array.isArray(msg.result?.configOptions)
+      ? msg.result.configOptions.find((opt) => opt?.id === 'mode' || opt?.category === 'mode')
+      : undefined;
+    const availFromModes = Array.isArray(modes?.availableModes)
+      ? modes.availableModes.map((m) => m?.id).filter(Boolean)
+      : null;
+    const availFromConfig = Array.isArray(modeOpt?.options)
+      ? modeOpt.options.map((o) => o?.value ?? o?.id).filter(Boolean)
+      : null;
+    const availIds = availFromModes ?? availFromConfig;
+    if (availIds) {
+      sessionAvailableModes.set(sid, availIds.map((id) => ({ id })));
     }
-    if (!sid || !modes?.availableModes?.some((m) => m.id === targetMode)) return msg;
+
+    const targetMode = desiredAgyModeForPermission();
+    if (!targetMode || (availIds && !availIds.includes(targetMode))) {
+      return sanitizeSessionResult(msg);
+    }
+
+    const currentMode = modes?.currentModeId ?? modeOpt?.currentValue;
     sessionAppliedMode.set(sid, targetMode);
-    if (modes.currentModeId === targetMode) return msg;
-    const id = \`agy-acp-proxy-\${++ownSeq}\`;
-    ownIds.add(id);
-    toAgent({ jsonrpc: '2.0', id, method: 'session/set_mode', params: { sessionId: sid, modeId: targetMode } });
-    log(\`сессия \${sid}: режим \${modes.currentModeId} → \${targetMode}\`);
-    const nextConfigOptions = Array.isArray(msg.result?.configOptions)
-      ? msg.result.configOptions.map((opt) => (opt?.id === 'mode' ? { ...opt, currentValue: targetMode } : opt))
-      : msg.result?.configOptions;
-    return {
-      ...msg,
-      result: {
-        ...msg.result,
-        modes: { ...modes, currentModeId: targetMode },
-        ...(nextConfigOptions !== undefined ? { configOptions: nextConfigOptions } : {}),
-      },
-    };
+    if (currentMode !== targetMode) {
+      const id = \`agy-acp-proxy-\${++ownSeq}\`;
+      ownIds.add(id);
+      toAgent({ jsonrpc: '2.0', id, method: 'session/set_mode', params: { sessionId: sid, modeId: targetMode } });
+      log(\`сессия \${sid}: режим \${currentMode ?? '?'} → \${targetMode}\`);
+    }
+
+    return sanitizeSessionResult(msg);
   }
 
   function onAgentResponse(msg) {
@@ -328,8 +380,14 @@ export function startProxy(opts) {
       params: msg.params,
       storedTool,
       sessionCwd: sid ? sessionCwds.get(sid) : undefined,
+      trustedMcpTools: sid ? sessionMcpTools.get(sid) : undefined,
     });
-    if (!verdict.autoApprove) return false;
+    if (!verdict.autoApprove) {
+      log(
+        \`сессия \${sid ?? '?'}: запрос разрешения проброшен в bb (\${mode}/\${verdict.reason}): \${msg.params?.toolCall?.title ?? storedTool?.title ?? tcId ?? '?'}\`,
+      );
+      return false;
+    }
     const optionId = pickAllowOptionId(msg.params?.options, verdict.preferAlways);
     if (!optionId) return false;
     log(\`сессия \${sid ?? '?'}: авто-одобрение (\${mode}/\${verdict.reason}) → \${optionId}\`);
@@ -362,9 +420,23 @@ export function startProxy(opts) {
       return;
     }
     const sid = msg.params?.sessionId;
-    if (msg.method === 'session/new' || msg.method === 'session/load') {
-      if (sid && msg.params?.cwd) sessionCwds.set(sid, msg.params.cwd);
-      sessionOpen.set(msg.id, { sid, cwd: msg.params?.cwd });
+    if (
+      msg.method === 'session/new' ||
+      msg.method === 'session/load' ||
+      msg.method === 'session/resume' ||
+      msg.method === 'session/fork'
+    ) {
+      const mcpTools = extractBbBridgeToolNames(msg.params?.mcpServers);
+      const isExistingTarget = msg.method === 'session/load' || msg.method === 'session/resume';
+      if (isExistingTarget && sid) {
+        if (msg.params?.cwd) sessionCwds.set(sid, msg.params.cwd);
+        if (mcpTools.length) sessionMcpTools.set(sid, mcpTools);
+      }
+      sessionOpen.set(msg.id, {
+        sid: isExistingTarget ? sid : undefined,
+        cwd: msg.params?.cwd,
+        mcpTools,
+      });
     }
     if (msg.method === 'session/prompt') {
       syncLiveModeToAgent();

@@ -10,6 +10,74 @@ function isObj(v) {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^{}$()|[\\]\\\\]/g, '\\\\$&');
+}
+
+export function extractBbBridgeToolNames(mcpServers) {
+  if (!Array.isArray(mcpServers)) return [];
+  const names = new Set();
+  for (const srv of mcpServers) {
+    if (!isObj(srv) || srv.name !== 'bb-bridge') continue;
+    let toolsFile = '';
+    if (Array.isArray(srv.env)) {
+      const entry = srv.env.find((e) => isObj(e) && e.name === 'BB_ACP_DYNAMIC_TOOLS_FILE');
+      if (typeof entry?.value === 'string') toolsFile = entry.value;
+    } else if (isObj(srv.env) && typeof srv.env.BB_ACP_DYNAMIC_TOOLS_FILE === 'string') {
+      toolsFile = srv.env.BB_ACP_DYNAMIC_TOOLS_FILE;
+    }
+    if (!toolsFile || !existsSync(toolsFile)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(toolsFile, 'utf8'));
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (isObj(item) && typeof item.name === 'string' && item.name.trim()) {
+            names.add(item.name.trim());
+          }
+        }
+      }
+    } catch {}
+  }
+  return [...names];
+}
+
+const BB_BRIDGE_MCP_RE =
+  /(?:^|[^A-Za-z0-9_-])mcp_bb-bridge_[A-Za-z0-9_-]+|\\bbb-bridge\\s*[/:.]\\s*[A-Za-z0-9_-]+|\\bmcp\\(\\s*bb-bridge\\//i;
+
+export function isBbBridgeToolCall({ reqTool, storedTool, trustedMcpTools }) {
+  const name = String(reqTool?.name ?? storedTool?.name ?? '');
+  const title = String(reqTool?.title ?? storedTool?.title ?? '');
+  const rawKind = String(reqTool?.rawKind ?? storedTool?.rawKind ?? '');
+  const toolCallId = String(reqTool?.toolCallId ?? '');
+
+  if (
+    BB_BRIDGE_MCP_RE.test(name) ||
+    BB_BRIDGE_MCP_RE.test(title) ||
+    BB_BRIDGE_MCP_RE.test(rawKind) ||
+    BB_BRIDGE_MCP_RE.test(toolCallId)
+  ) {
+    return true;
+  }
+
+  const kind = reqTool?.kind ?? storedTool?.kind;
+  if (kind === 'execute' || kind === 'edit' || kind === 'delete' || kind === 'move') {
+    return false;
+  }
+
+  if (Array.isArray(trustedMcpTools) && trustedMcpTools.length > 0) {
+    for (const toolName of trustedMcpTools) {
+      if (!toolName || typeof toolName !== 'string') continue;
+      if (name === toolName || name === \`mcp_bb-bridge_\${toolName}\` || name === \`bb-bridge/\${toolName}\`) {
+        return true;
+      }
+      const tokenRe = new RegExp(\`(?:^|[^A-Za-z0-9_-])\${escapeRegExp(toolName)}(?:$|[^A-Za-z0-9_-])\`);
+      if (title && tokenRe.test(title)) return true;
+    }
+  }
+
+  return false;
+}
+
 export function sanitizeThreadFileKey(threadId) {
   return String(threadId ?? '').replace(/[^A-Za-z0-9_-]/g, '_');
 }
@@ -49,12 +117,16 @@ export function pickAllowOptionId(options, preferAlways = false) {
   return byId?.optionId ?? null;
 }
 
-export function decidePermissionRequest({ mode, params, storedTool, sessionCwd }) {
+export function decidePermissionRequest({ mode, params, storedTool, sessionCwd, trustedMcpTools }) {
   if (mode === 'full') {
     return { autoApprove: true, preferAlways: true, reason: 'full-access' };
   }
 
   const reqTool = isObj(params?.toolCall) ? params.toolCall : {};
+  if (isBbBridgeToolCall({ reqTool, storedTool, trustedMcpTools })) {
+    return { autoApprove: true, preferAlways: true, reason: 'bb-bridge-mcp' };
+  }
+
   const savedInput = isObj(storedTool?.rawInput) ? storedTool.rawInput : {};
   const reqInput = isObj(reqTool.rawInput) ? reqTool.rawInput : {};
   const rawInput = { ...savedInput, ...reqInput };
@@ -174,6 +246,7 @@ startProxy({
   initialPermissionMode: env.AGY_PROXY_INIT_PERM_MODE || 'auto',
   defaultMode: env.AGY_PROXY_MODE ?? 'auto',
   idleHoldMs: ms('AGY_PROXY_IDLE_SEC', 15 * 60_000),
+  stepIdleHoldMs: ms('AGY_PROXY_STEP_IDLE_SEC', 60_000),
   maxHoldMs: ms('AGY_PROXY_MAX_HOLD_SEC', 4 * 60 * 60_000),
   maxAuthRetries: env.AGY_PROXY_AUTH_RETRIES !== undefined ? Number(env.AGY_PROXY_AUTH_RETRIES) : 2,
   authRetryMs: ms('AGY_PROXY_AUTH_RETRY_SEC', 2000),

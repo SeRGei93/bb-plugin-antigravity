@@ -183,9 +183,40 @@ export function conversationState(steps, since = 0) {
     if (entry.timer && now >= entry.expiresAt) open.delete(tid);
   }
   const last = steps.at(-1);
-  const settled = !last || (last.type === 'PLANNER_RESPONSE' && !(last.tool_calls?.length) && last.status === 'DONE');
+  const settled = !last || isConversationSettled(steps);
   const lastAt = Date.parse(last?.created_at ?? '') || 0;
   return { settled: settled || lastAt < since, openTasks: [...open.values()].map((e) => e.label) };
+}
+
+function isTerminalAbortedStep(step) {
+  if (!step) return false;
+  const status = String(step.status ?? '').toUpperCase();
+  if (status === 'CANCELED' || status === 'CANCELLED') return true;
+  if (status !== 'ERROR') return false;
+  const text = \`\${step.error ?? ''}\\n\${step.content ?? ''}\`;
+  return /permission check failed|user denied permission|tool execution was canceled|cascade.*cancel/i.test(text);
+}
+
+function isConversationSettled(steps) {
+  const last = steps.at(-1);
+  if (!last) return true;
+  if (last.type === 'PLANNER_RESPONSE' && !(last.tool_calls?.length) && last.status === 'DONE') {
+    return true;
+  }
+  // Если каскад agy отменён из-за отказа в разрешении (CancelCascadeInvocation), финальный PLANNER_RESPONSE
+  // уже не появится: проверяем хвост шагов после последнего PLANNER_RESPONSE.
+  const tail = [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const s = steps[i];
+    if (!s || s.type === 'PLANNER_RESPONSE' || s.type === 'USER_INPUT' || s.type === 'SYSTEM_MESSAGE') break;
+    tail.push(s);
+  }
+  if (!tail.length) return false;
+  const anyRunning = tail.some((s) => {
+    const st = String(s.status ?? '').toUpperCase();
+    return st === 'RUNNING' || st === 'PENDING';
+  });
+  return !anyRunning && tail.some(isTerminalAbortedStep);
 }
 
 function readConversation(brainDir, id) {

@@ -150,12 +150,25 @@ export async function rewriteBridgeRequestLine(
   const home = options?.homeDir ?? homedir();
   const hasNestedOptions = SESSION_LAUNCH_METHODS.has(method) && isRecord(params["options"]);
   const optionsContainer = hasNestedOptions ? { ...(params["options"] as Record<string, unknown>) } : null;
+  const requestEnvVars = isRecord(optionsContainer?.["envVars"])
+    ? toStringRecord(optionsContainer["envVars"])
+    : isRecord(params["envVars"])
+      ? toStringRecord(params["envVars"])
+      : {};
+  const resolvedThreadId =
+    typeof params["threadId"] === "string" && params["threadId"]
+      ? params["threadId"]
+      : requestEnvVars["BB_THREAD_ID"] || "";
   const rawPermMode = optionsContainer?.["permissionMode"];
+  const effectivePermMode: "accept-edits" | "auto" | "full" =
+    rawPermMode === "accept-edits" || rawPermMode === "auto" || rawPermMode === "full"
+      ? rawPermMode
+      : "auto";
   if (
-    typeof params["threadId"] === "string" &&
+    resolvedThreadId &&
     (rawPermMode === "accept-edits" || rawPermMode === "auto" || rawPermMode === "full")
   ) {
-    writeLivePermissionModeFile(home, params["threadId"], rawPermMode);
+    writeLivePermissionModeFile(home, resolvedThreadId, rawPermMode);
   }
   if (optionsContainer && optionsContainer["permissionMode"] === "auto") {
     // ACP-мост BB поддерживает только "accept-edits" (approvalReviewer: "user") и "full".
@@ -204,12 +217,6 @@ export async function rewriteBridgeRequestLine(
   const resolveExec = options?.resolveExecutable ?? ((explicit) => resolveAgyExecutable(explicit, options?.homeDir));
   const resolvedAgy = await resolveExec(settings.agyExecutable);
 
-  const requestEnvVars = isRecord(optionsContainer?.["envVars"])
-    ? toStringRecord(optionsContainer["envVars"])
-    : isRecord(params["envVars"])
-      ? toStringRecord(params["envVars"])
-      : {};
-
   const baseLaunch = isRecord(providerOptions["acpLaunchSpec"])
     ? { ...providerOptions["acpLaunchSpec"] }
     : { displayName: "Antigravity", command: "agy", args: ["acp"], env: {} };
@@ -243,12 +250,13 @@ export async function rewriteBridgeRequestLine(
   const proxyEnv: Record<string, string> = {
     ...baseEnv,
     AGY_PROXY_MODE: settings.defaultSessionMode === "off" ? "" : settings.defaultSessionMode,
+    AGY_PROXY_INIT_PERM_MODE: effectivePermMode,
     AGY_PROXY_IDLE_SEC: String(settings.idleHoldSec),
     AGY_PROXY_MAX_HOLD_SEC: String(settings.maxHoldSec),
     AGY_PROXY_AUTH_RETRIES: String(settings.authRetries),
     AGY_PROXY_SOCK_DIR: baseEnv["AGY_PROXY_SOCK_DIR"] ?? join(home, DEFAULT_SOCK_DIR_REL),
     AGY_PROXY_LIVE_MODES_DIR: baseEnv["AGY_PROXY_LIVE_MODES_DIR"] ?? join(home, DEFAULT_LIVE_MODES_DIR_REL),
-    ...(typeof params["threadId"] === "string" ? { AGY_PROXY_BB_THREAD_ID: params["threadId"] } : {}),
+    ...(resolvedThreadId ? { AGY_PROXY_BB_THREAD_ID: resolvedThreadId } : {}),
     AGY_PROXY_LOG: baseEnv["AGY_PROXY_LOG"] ?? join(home, DEFAULT_LOG_DIR_REL, "proxy.log"),
   };
 

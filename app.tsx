@@ -379,6 +379,27 @@ function AntigravityPoolSettingsSection() {
   );
 }
 
+const BB_STICKY_PERMISSION_STORAGE_KEY = "bb.promptbox.permission-mode";
+
+function persistStickyPermissionMode(mode: "accept-edits" | "auto" | "full"): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    const prev = window.localStorage.getItem(BB_STICKY_PERMISSION_STORAGE_KEY);
+    if (prev === mode) return;
+    window.localStorage.setItem(BB_STICKY_PERMISSION_STORAGE_KEY, mode);
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: BB_STICKY_PERMISSION_STORAGE_KEY,
+        oldValue: prev,
+        newValue: mode,
+        storageArea: window.localStorage,
+      }),
+    );
+  } catch {
+    // в окружениях без localStorage игнорируем
+  }
+}
+
 function LivePermissionSyncBanner() {
   const composer = useComposer();
   const rpc = useRpc<typeof antigravityAdminRpcContract>();
@@ -386,17 +407,31 @@ function LivePermissionSyncBanner() {
   const threadId = scope.kind === "thread" ? scope.threadId : null;
   const providerId = composer.selection?.providerId ?? null;
   const permissionMode = composer.selection?.permissionMode ?? null;
-  const lastSyncedRef = useRef<string | null>(null);
+  const prevByThreadRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
-    if (!threadId || providerId !== "antigravity") return;
+    if (providerId !== "antigravity") return;
     if (permissionMode !== "accept-edits" && permissionMode !== "auto" && permissionMode !== "full") {
       return;
     }
-    const key = `${threadId}:${permissionMode}`;
-    if (lastSyncedRef.current === key) return;
-    lastSyncedRef.current = key;
-    void rpc.call("session.setLivePermissionMode", { threadId, permissionMode }).catch(() => {});
+    if (!threadId) {
+      // В композере нового треда просто запоминаем выбор в sticky storage
+      persistStickyPermissionMode(permissionMode);
+      return;
+    }
+    const prev = prevByThreadRef.current.get(threadId);
+    prevByThreadRef.current.set(threadId, permissionMode);
+    if (prev === permissionMode) return;
+
+    // При первом открытии вкладки треда не затираем живой Full access старым auto прошлого хода,
+    // но если пользователь реально переключил селектор в открытом треде — синхронизируем и запоминаем для новых тредов.
+    const userChangedInThread = prev !== undefined;
+    if (userChangedInThread) {
+      persistStickyPermissionMode(permissionMode);
+    }
+    if (userChangedInThread || permissionMode === "full") {
+      void rpc.call("session.setLivePermissionMode", { threadId, permissionMode }).catch(() => {});
+    }
   }, [threadId, providerId, permissionMode, rpc]);
 
   return null;
@@ -412,7 +447,7 @@ export default definePluginApp((app) => {
   });
   app.composer.customize({
     id: "live-permission-sync",
-    scopes: ["thread"],
+    scopes: ["thread", "new-thread"],
     banners: [{ id: "sync", component: LivePermissionSyncBanner }],
   });
 });
