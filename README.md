@@ -1,21 +1,16 @@
 # bb-plugin-antigravity
 
-Плагин для [bb](https://getbb.app), добавляющий провайдер **Google Antigravity** (`agy acp`) со встроенным **BB Server Relay**, **пулом Google-аккаунтов (Account Pooler)**, удержанием фоновых задач/субагентов и отображением 5-часовых / недельных квот в BB.
+Плагин для [bb](https://getbb.app), добавляющий провайдер **Google Antigravity** (`agy acp`): запускайте треды на моделях Gemini, Claude и GPT через встроенный **BB Server Relay** (без локального VPN на ноутбуках), объединяйте несколько Google-аккаунтов в **пул с автопереключением квот**, удерживайте фоновые задачи и субагентов и следите за 5-часовыми и недельными лимитами прямо в bb.
 
-## Главные возможности
+![Демонстрация автопереключения пула аккаунтов и выбора моделей Antigravity в bb](screenshots/demo.gif)
 
-1. **Проброс запросов через BB-сервер (`Server Relay`) — как в Account Pooler**
-   - Все вызовы `agy` к `daily-cloudcode-pa.googleapis.com` (включая SSE-стрим `streamGenerateContent?alt=sse`, список моделей и `/usage`) автоматически туннелируются с клиентских машин через `CLOUD_CODE_URL` на роут `/api/v1/plugins/antigravity/http/relay` вашего BB-сервера (`ddd.getbb.app`).
-   - Клиентскому ноутбуку не нужен локальный VPN: в Google стучится только BB-сервер.
-2. **Пул аккаунтов с автопереключением (`Account Pooler`)**
-   - Добавляйте 2+ Google-аккаунтов прямо на BB-сервер через PKCE-вход (`bb antigravity account add` → вставка callback-ссылки из любого браузера). Refresh-токены хранятся только на сервере в защищённом `0600` secret storage.
-   - Сервер сам обновляет часовые OAuth-токены, синхронно подставляет `Authorization: Bearer ...` и `body.project` (`cloudaicompanionProject`), держит пин активной сессии ради prompt-кэша, уводит новые треды на следующий аккаунт при достижении порога `switchThresholdPercent` (по умолчанию `90%`) по семейству `Gemini` или `Claude & GPT`, и мгновенно делает **failover** на следующий аккаунт при `429` или `5xx`!
-   - Если в пул не добавлено ни одного аккаунта, плагин прозрачно работает как **Server Relay** с локальным логином `agy acp --login`.
-3. **Встроенный `agy-acp-proxy` и хуки `PreToolUse`**
-   - Не даёт BB закрыть ход, пока живы фоновые задачи (`run_command`) и субагенты (`brain/<sessionId>/.system_generated/`).
-   - Подчитывает локальные картинки в base64 и пробрасывает опасные команды субагентов (`rm -rf`, `git push`, `BypassSandbox` и др.) в кнопки подтверждения BB, а также исполняет проектные гарды из `.claude/settings.json`.
-4. **Provider Usage в `Settings → Usage` и нативный диалект ленты**
-   - Отображает 5h и Weekly окна квот в штатной панели Usage BB и переводит PascalCase-инструменты Antigravity в нативные карточки команд, диффов, субагентов и шагов плана.
+## Возможности
+
+- **BB Server Relay без локального VPN** — весь трафик `agy` к `daily-cloudcode-pa.googleapis.com` (включая SSE-стримы, список моделей и `/usage`) автоматически туннелируется с подключённых машин через BB-сервер (`/api/v1/plugins/antigravity/http/relay`).
+- **Пул Google-аккаунтов с автопереключением** — добавляйте 2+ аккаунта через визуальную панель `Settings → Plugins → Antigravity` или CLI. Сервер держит пин активной сессии ради prompt-кэша, переводит новые треды на следующий аккаунт при достижении `switchThresholdPercent` (по умолчанию `90%`) и мгновенно делает failover при `429` или `5xx`. Без добавленных аккаунтов плагин прозрачно работает как Server Relay с локальным `agy acp --login`.
+- **Удержание фоновых задач и субагентов** — встроенный `agy-acp-proxy` не закрывает ход, пока живы фоновые команды (`run_command`) или субагенты, автоматически повторяет `401` при истечении часового OAuth-токена посреди хода и подчитывает локальные картинки в base64.
+- **Контроль прав и хуки `PreToolUse`** — поддержка режимов `Auto`, `Accept edits` и `Full access` (включая живую смену посреди хода), отправка опасных команд субагентов (`rm -rf`, `git push`, `BypassSandbox`) в кнопки подтверждения bb и мост для проектных гардов из `.claude/settings.json`.
+- **Квоты 5h / Weekly и нативный диалект ленты** — отображение живых окон квот по семействам `Gemini` и `Claude & GPT` в `Settings → Provider usage` и нативный рендер инструментов Antigravity в ленте bb.
 
 ## Установка
 
@@ -23,30 +18,65 @@
 bb plugin install https://github.com/polza-ai/bb-plugin-antigravity
 ```
 
-На машине, где открываются воркспейсы, должен быть установлен бинарь `agy` (и выполнен базовый вход `agy acp --login`).
+Установка отслеживает последний тег релиза (`v0.x`); обновить плагин можно командой `bb plugin update antigravity`.
 
-## Добавление нескольких аккаунтов в пул на сервере
+На машине, где открываются воркспейсы, должен быть установлен [Google Antigravity CLI](https://antigravity.google/docs/getting-started) (`agy`) и выполнен базовый вход `agy acp --login`.
+
+Затем откройте **Settings → Plugins → Antigravity**, нажмите **+ Добавить Google-аккаунт**, войдите в браузере и вставьте URL/код со страницы `antigravity.google/oauth-callback`. Точно так же добавьте резервные аккаунты и расставьте приоритеты — сервер сам начнёт маршрутизировать запросы и балансировать квоты.
+
+## Скриншоты
+
+Панель пула Google-аккаунтов в настройках плагина: статусы, приоритеты, живые квоты 5h / Weekly по `Gemini` и `Claude & GPT`, а также параметры Server Relay и прокси.
+
+![Панель пула Google-аккаунтов Antigravity в настройках bb](screenshots/settings-pool.png)
+
+Выбор модели в композере bb: модели провайдера Antigravity, уровни reasoning (`Low / Medium / High / XHigh`) и индикатор пула.
+
+![Выбор модели Antigravity и уровня reasoning в композере bb](screenshots/model-picker.png)
+
+Панель `Settings → Provider usage`: агрегированные 5-часовые и недельные окна квот пула с указанием активного и резервного аккаунта.
+
+![Окна квот Antigravity в Settings → Provider usage](screenshots/usage.png)
+
+## Как это работает
+
+- **Серверная часть** (`server.ts`, `src/pool/`) поднимает HTTP-роуты `/relay` и `/usage`, хранит refresh-токены пула в защищённом `0600` secret storage и метаданные в SQLite, обновляет часовые OAuth-токены, синхронно подставляет `Authorization: Bearer ...` и `body.project`, держит 30-минутный session pin для сохранения prompt-кэша, обновляет квоты по расписанию каждые 5 минут и публикует их в `Settings → Provider usage`.
+- **Хост-часть** (`src/host.ts`, `src/runtime/`, `src/dialect.ts`, `src/hooks.ts`) запускает `agy acp` через встроенный `agy-acp-proxy`, пробрасывает переменные `BB_AGY_RELAY_URL` / `BB_AGY_USAGE_URL` / `BB_AGY_HUB_TOKEN`, удерживает `end_turn` до завершения фоновых команд и субагентов, управляет `~/.gemini/config/hooks.json` и переводит PascalCase-инструменты Antigravity в нативные карточки bb.
+- **Фронтенд** (`app.tsx`, `src/ui/`) добавляет секцию управления пулом в `Settings → Plugins → Antigravity` с OAuth PKCE-подключением, управлением приоритетами и real-time обновлением квот.
+
+## CLI
 
 ```sh
-# 1. Начать PKCE-сессию (печатает ссылку для любого браузера)
-bb antigravity account add --label "Main Ultra" --priority 10
+# Статус Server Relay, пула аккаунтов, бинаря agy и хуков
+bb antigravity status
 
-# 2. Вставить URL страницы https://antigravity.google/oauth-callback?code=... после входа
+# Добавить аккаунт в пул через OAuth PKCE (код передаётся через stdin)
+bb antigravity account add --label "Main Ultra" --priority 10
 printf '%s\n' '<CALLBACK_URL_ИЛИ_КОД>' | bb antigravity account login-complete --session <agysess_...> --code-stdin
 
-# 3. Точно так же добавить второй/третий аккаунт
-bb antigravity account add --label "Backup" --priority 20
-
-# 4. Проверить пул и живые 5h/Weekly лимиты всех аккаунтов
+# Проверить список аккаунтов, живые 5h/Weekly квоты и управление пулом
 bb antigravity account list --refresh
-bb antigravity status
+bb antigravity account priority <id> 20
+bb antigravity usage
+
+# Управление хуками PreToolUse и ротация токена машины
+bb antigravity hooks install
+bb antigravity token rotate
 ```
 
-## Проверка и сборка
+## Разработка
 
 ```sh
+npm install
 npm test
 npm run typecheck
-env -u BB_CLI /Applications/bb.app/Contents/Resources/app.asar.unpacked/node_modules/bb-app/host-daemon/dist/bb plugin types --check
-env -u BB_CLI /Applications/bb.app/Contents/Resources/app.asar.unpacked/node_modules/bb-app/host-daemon/dist/bb plugin build .
+bb plugin types --check
+bb plugin build .
+bb plugin install /path/to/bb-antigravity --yes
 ```
+
+Подробности для агентов и полный список флагов CLI описаны в [`skills/antigravity/SKILL.md`](skills/antigravity/SKILL.md).
+
+## Лицензия
+
+[MIT](LICENSE).
