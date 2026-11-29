@@ -1,0 +1,65 @@
+{
+  "name": "bb-plugin-antigravity",
+  "version": "0.1.0",
+  "description": "Google Antigravity (agy acp) provider for bb with server relay, multi-account quota pool, background-task hold proxy, and usage windows.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/polza-ai/bb-plugin-antigravity.git"
+  },
+  "homepage": "https://github.com/polza-ai/bb-plugin-antigravity",
+  "type": "module",
+  "engines": {
+    "bb": ">=0.50",
+    "bbPluginSdk": ">=0.6.157"
+  },
+  "bb": {
+    "name": "Antigravity [Experimental]",
+    "description": "Run bb threads on Google Antigravity (agy acp) with BB Server Relay, multi-account quota pooling, background-task hold, and 5h/weekly usage.",
+    "branding": {
+      "icon": "./icons/antigravity.svg",
+      "experimental_icons": {
+        "mark": "./icons/antigravity.svg"
+      }
+    },
+    "server": "./server.ts",
+    "host": "./src/host.ts",
+    "skills": [
+      "skills"
+    ],
+    "experimental_providers": [
+      {
+        "kind": "agent",
+        "id": "antigravity",
+        "displayName": "Antigravity"
+      }
+    ]
+  },
+  "keywords": [
+    "bb-plugin",
+    "antigravity",
+    "agy",
+    "acp",
+    "provider"
+  ],
+  "scripts": {
+    "build": "bb plugin build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@get-bb/plugin-sdk": "0.6.157",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "better-sqlite3": "^12.0.0",
+    "cron-parser": "^5.5.0",
+    "hono": "^4.11.9",
+    "typescript": "^5.7.0",
+    "vitest": "^4.0.0"
+  }
+}

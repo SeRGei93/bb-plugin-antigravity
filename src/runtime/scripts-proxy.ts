@@ -1,0 +1,481 @@
+// Основной цикл ACP-прокси и CLI-обёртка.
+
+export const PROXY_MJS = `// ACP-прокси между клиентом (bb) и агентом (agy acp).
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { busyReasons, rootOf, stepCount } from './activity.mjs';
+import { listen } from './permission.mjs';
+import { normalizePrompt } from './prompt-images.mjs';
+
+const AUTH_401_RE = /^\\s*⚠\\s*UNAUTHENTICATED\\s*\\(code\\s+401\\):/;
+const AGENT_ERROR_RE = /^\\s*⚠\\s*[A-Z_]+\\s*\\(code\\s+\\d+\\):/;
+const CONTINUE_PROMPT = [
+  {
+    type: 'text',
+    text: 'Continue the interrupted turn from where you left off without repeating text already sent.',
+  },
+];
+
+export function startProxy({
+  command,
+  args,
+  brainDir,
+  logFile,
+  pollMs = 2000,
+  quietMs = 5000,
+  idleHoldMs = 15 * 60_000,
+  maxHoldMs = 4 * 60 * 60_000,
+  settleMs = 1000,
+  defaultMode = 'auto',
+  maxAuthRetries = 2,
+  authRetryMs = 2000,
+  sockDir,
+  extraEnv = {},
+  onSessionActive,
+  onExit,
+  input = process.stdin,
+  output = process.stdout,
+}) {
+  const since = Math.floor(Date.now() / 1000) * 1000;
+  if (logFile) {
+    try { mkdirSync(dirname(logFile), { recursive: true }); } catch {}
+  }
+  const log = (text) => {
+    if (!logFile) return;
+    try {
+      appendFileSync(logFile, \`\${new Date().toISOString()} [\${process.pid}] \${text}\\n\`);
+    } catch {}
+  };
+
+  const childEnv = { ...process.env, ...extraEnv };
+  delete childEnv.BB_AGY_HUB_TOKEN;
+  const agent = spawn(command, args, { env: childEnv, stdio: ['pipe', 'pipe', 'inherit'] });
+  const toClient = (msg) => output.write(JSON.stringify(msg) + '\\n');
+  const toAgent = (msg) => agent.stdin.write(JSON.stringify(msg) + '\\n');
+
+  const promptSession = new Map();
+  const turns = new Map();
+  const sessionOpen = new Map();
+  const sessionCwds = new Map();
+  const ownIds = new Set();
+  let ownSeq = 0;
+  const sessions = new Set();
+  const asks = new Map();
+  const decided = new Map();
+  const openTools = new Map();
+  const holds = new Map();
+
+  const toolsOf = (sid) => openTools.get(sid) ?? openTools.set(sid, new Map()).get(sid);
+
+  function clearTurnTimers(turn) {
+    if (!turn) return;
+    if (turn.retryTimer) clearTimeout(turn.retryTimer);
+    if (turn.settleTimer) clearTimeout(turn.settleTimer);
+    turn.retryTimer = null;
+    turn.settleTimer = null;
+  }
+
+  function finishTurn(sid, response) {
+    const turn = turns.get(sid);
+    clearTurnTimers(turn);
+    turns.delete(sid);
+    openTools.delete(sid);
+    if (response) toClient(response);
+  }
+
+  function scheduleAuthRetry(sid, fallbackResponse) {
+    const turn = turns.get(sid);
+    if (!turn) return;
+    clearTurnTimers(turn);
+    turn.retries += 1;
+    turn.stashed401 = false;
+    turn.fatalError = null;
+    turn.pendingResponse = fallbackResponse;
+    log(\`сессия \${sid}: 401 UNAUTHENTICATED, авто-повтор хода (\${turn.retries}/\${maxAuthRetries}) через \${Math.round(authRetryMs / 1000)} с\`);
+    turn.retryTimer = setTimeout(() => {
+      turn.retryTimer = null;
+      if (turns.get(sid) !== turn) return;
+      turn.pendingResponse = null;
+      const retryId = \`agy-acp-proxy-\${++ownSeq}\`;
+      turn.activeReqId = retryId;
+      promptSession.set(retryId, sid);
+      const prompt = stepCount(brainDir, sid) > turn.stepsBefore ? CONTINUE_PROMPT : (turn.origPrompt ?? CONTINUE_PROMPT);
+      toAgent({ jsonrpc: '2.0', id: retryId, method: 'session/prompt', params: { sessionId: sid, prompt } });
+    }, authRetryMs);
+  }
+
+  function trackUpdate(msg) {
+    const params = msg.params;
+    const sid = params?.sessionId;
+    const u = params?.update;
+    if (!sid || !u) return true;
+    const holdState = holds.get(sid);
+    if (holdState) holdState.lastActivity = Date.now();
+    const turn = turns.get(sid);
+
+    if (u.sessionUpdate === 'agent_message_chunk') {
+      const text = String(u.content?.text ?? '');
+      if (AUTH_401_RE.test(text) && turn && turn.retries < maxAuthRetries) {
+        turn.stashed401 = true;
+        turn.lastAuthChunk = msg;
+        turn.fatalError = '401 UNAUTHENTICATED';
+        if (turn.activeReqId === null) {
+          const fallback = holdState?.response ?? turn.pendingResponse;
+          if (holdState) {
+            clearInterval(holdState.timer);
+            holds.delete(sid);
+          }
+          scheduleAuthRetry(sid, fallback);
+        }
+        return false;
+      }
+      if (AGENT_ERROR_RE.test(text)) {
+        const errLabel = text.trim().split('\\n')[0].slice(0, 80);
+        if (turn) {
+          turn.stashed401 = false;
+          turn.lastAuthChunk = null;
+          turn.fatalError = errLabel;
+          if (turn.activeReqId === null) {
+            toClient(msg);
+            if (holdState) release(sid, \`ошибка агента (\${errLabel})\`);
+            else finishTurn(sid, turn.pendingResponse);
+            return false;
+          }
+        }
+        return true;
+      }
+      if (turn) {
+        turn.retries = 0;
+        turn.stashed401 = false;
+        turn.lastAuthChunk = null;
+        turn.fatalError = null;
+      }
+      return true;
+    }
+
+    if (turn && (u.sessionUpdate === 'agent_thought_chunk' || u.sessionUpdate === 'tool_call')) {
+      turn.retries = 0;
+      turn.stashed401 = false;
+      turn.lastAuthChunk = null;
+      turn.fatalError = null;
+    }
+
+    if (u.sessionUpdate !== 'tool_call' && u.sessionUpdate !== 'tool_call_update') return true;
+    const tools = toolsOf(sid);
+    const title = String(u.title ?? u.toolCallId ?? '');
+    const daemon = (u.rawInput ?? u.args)?.IsDaemon === true || title.includes('mcp_bb-bridge_bb_workflow_result');
+    if ((u.status === 'in_progress' || u.status === 'pending') && !daemon) tools.set(u.toolCallId, title);
+    else tools.delete(u.toolCallId);
+    return true;
+  }
+
+  function reasonsFor(sid) {
+    let brain = [];
+    try {
+      brain = busyReasons(brainDir, sid, since);
+    } catch (e) {
+      log(\`ошибка чтения brain: \${e.message}\`);
+    }
+    const tools = toolsOf(sid);
+    if (!brain.length && stepCount(brainDir, sid) > 0) {
+      tools.clear();
+      return [];
+    }
+    const acp = [...tools.values()].map((t) => \`команда «\${t}»\`);
+    return [...acp, ...brain];
+  }
+
+  function release(sid, why, override) {
+    const holdState = holds.get(sid);
+    if (!holdState) return;
+    clearInterval(holdState.timer);
+    holds.delete(sid);
+    const response = override ? { ...holdState.response, result: { ...holdState.response.result, ...override } } : holdState.response;
+    log(\`сессия \${sid}: ход закрыт (\${why}), держали \${Math.round((Date.now() - holdState.startedAt) / 1000)} с\`);
+    finishTurn(sid, response);
+  }
+
+  function hold(sid, response) {
+    const now = Date.now();
+    const h = { response, startedAt: now, lastActivity: now, lastReasons: '', lastSteps: stepCount(brainDir, sid) };
+    holds.set(sid, h);
+    h.timer = setInterval(() => {
+      const reasons = reasonsFor(sid);
+      const text = reasons.join('; ');
+      const steps = stepCount(brainDir, sid);
+      if (steps !== h.lastSteps || text !== h.lastReasons) {
+        h.lastActivity = Date.now();
+        h.lastSteps = steps;
+      }
+      if (text !== h.lastReasons) log(\`сессия \${sid}: ждём — \${text || 'тишины'}\`);
+      h.lastReasons = text;
+      if (Date.now() - h.startedAt > maxHoldMs) return release(sid, 'предел ожидания');
+      if (Date.now() - h.lastActivity > idleHoldMs) return release(sid, 'простой в ожидании');
+      if (!reasons.length && Date.now() - h.lastActivity >= quietMs) release(sid, 'фоновая работа закончена');
+    }, pollMs);
+  }
+
+  function applyDefaultMode(msg) {
+    const opened = sessionOpen.get(msg.id);
+    sessionOpen.delete(msg.id);
+    const sid = msg.result?.sessionId ?? opened?.sid;
+    if (sid && opened?.cwd) sessionCwds.set(sid, opened.cwd);
+    if (sid && !msg.error) {
+      sessions.add(sid);
+      onSessionActive?.(sid);
+    }
+    if (!defaultMode) return msg;
+    const modes = msg.result?.modes;
+    if (!sid || !modes?.availableModes?.some((m) => m.id === defaultMode) || modes.currentModeId === defaultMode) return msg;
+    const id = \`agy-acp-proxy-\${++ownSeq}\`;
+    ownIds.add(id);
+    toAgent({ jsonrpc: '2.0', id, method: 'session/set_mode', params: { sessionId: sid, modeId: defaultMode } });
+    log(\`сессия \${sid}: режим \${modes.currentModeId} → \${defaultMode}\`);
+    const nextConfigOptions = Array.isArray(msg.result?.configOptions)
+      ? msg.result.configOptions.map((opt) => (opt?.id === 'mode' ? { ...opt, currentValue: defaultMode } : opt))
+      : msg.result?.configOptions;
+    return {
+      ...msg,
+      result: {
+        ...msg.result,
+        modes: { ...modes, currentModeId: defaultMode },
+        ...(nextConfigOptions !== undefined ? { configOptions: nextConfigOptions } : {}),
+      },
+    };
+  }
+
+  function onAgentResponse(msg) {
+    if (ownIds.delete(msg.id)) {
+      if (msg.error) log(\`ошибка set_mode: \${JSON.stringify(msg.error)}\`);
+      return;
+    }
+    if (sessionOpen.has(msg.id)) return toClient(applyDefaultMode(msg));
+    const sid = promptSession.get(msg.id);
+    if (!sid) return toClient(msg);
+    promptSession.delete(msg.id);
+    const turn = turns.get(sid);
+    if (!turn) return toClient(msg);
+    turn.activeReqId = null;
+    const clientMsg = { ...msg, id: turn.clientId };
+
+    if (msg.result?.stopReason !== 'end_turn') {
+      if (turn.lastAuthChunk && msg.error) toClient(turn.lastAuthChunk);
+      return finishTurn(sid, clientMsg);
+    }
+    if (turn.stashed401) return scheduleAuthRetry(sid, clientMsg);
+    if (turn.fatalError) {
+      if (turn.lastAuthChunk) toClient(turn.lastAuthChunk);
+      log(\`сессия \${sid}: ход закрыт из-за ошибки агента (\${turn.fatalError})\`);
+      return finishTurn(sid, clientMsg);
+    }
+
+    turn.pendingResponse = clientMsg;
+    turn.settleTimer = setTimeout(() => {
+      turn.settleTimer = null;
+      if (turns.get(sid) !== turn || turn.activeReqId !== null || turn.retryTimer) return;
+      turn.pendingResponse = null;
+      const reasons = reasonsFor(sid);
+      if (!reasons.length) return finishTurn(sid, clientMsg);
+      log(\`сессия \${sid}: агент закрыл ход, но работает — \${reasons.join('; ')}\`);
+      hold(sid, clientMsg);
+    }, settleMs);
+  }
+
+  createInterface({ input: agent.stdout }).on('line', (line) => {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      output.write(line + '\\n');
+      return;
+    }
+    if (msg.method === 'session/update' && !trackUpdate(msg)) return;
+    if (msg.method === undefined && msg.id !== undefined) return onAgentResponse(msg);
+    toClient(msg);
+  });
+
+  createInterface({ input }).on('line', (line) => {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      agent.stdin.write(line + '\\n');
+      return;
+    }
+    const sid = msg.params?.sessionId;
+    if (msg.method === 'session/new' || msg.method === 'session/load') {
+      if (sid && msg.params?.cwd) sessionCwds.set(sid, msg.params.cwd);
+      sessionOpen.set(msg.id, { sid, cwd: msg.params?.cwd });
+    }
+    if (msg.method === 'session/prompt') {
+      const normalizedPrompt = normalizePrompt(msg.params?.prompt, sessionCwds.get(sid), log);
+      msg = { ...msg, params: { ...msg.params, prompt: normalizedPrompt } };
+      if (holds.has(sid)) release(sid, 'новый ход клиента');
+      else if (turns.has(sid)) clearTurnTimers(turns.get(sid));
+      turns.set(sid, {
+        clientId: msg.id,
+        activeReqId: msg.id,
+        origPrompt: normalizedPrompt,
+        stepsBefore: stepCount(brainDir, sid),
+        retries: 0,
+        stashed401: false,
+        lastAuthChunk: null,
+        fatalError: null,
+        retryTimer: null,
+        settleTimer: null,
+        pendingResponse: null,
+      });
+      promptSession.set(msg.id, sid);
+      if (sid) {
+        sessions.add(sid);
+        onSessionActive?.(sid);
+      }
+    }
+    if (msg.method === undefined && asks.has(msg.id)) {
+      asks.get(msg.id)(msg);
+      asks.delete(msg.id);
+      return;
+    }
+    if (msg.method === 'session/cancel') {
+      if (holds.has(sid)) {
+        release(sid, 'отмена клиентом', { stopReason: 'cancelled' });
+      } else {
+        const turn = turns.get(sid);
+        if (turn && turn.activeReqId === null) {
+          log(\`сессия \${sid}: ход закрыт (отмена клиентом)\`);
+          finishTurn(sid, { jsonrpc: '2.0', id: turn.clientId, result: { stopReason: 'cancelled' } });
+        }
+      }
+    }
+    toAgent(msg);
+  });
+
+  async function onHook({ conversationId, toolCall, danger }) {
+    const root = rootOf(brainDir, sessions, conversationId);
+    if (!root) return { mine: false };
+    if (root === conversationId) return { mine: true, decision: { decision: 'ask' } };
+    const key = \`\${conversationId}/\${toolCall?.id}\`;
+    if (decided.has(key)) return { mine: true, decision: await decided.get(key) };
+    const turnOpen = turns.has(root);
+    if (!turnOpen) {
+      log(\`сессия \${root}: субагент \${conversationId.slice(0, 8)} просит «\${toolCall?.args?.CommandLine}», но ход закрыт — решает agy\`);
+      return { mine: true, decision: { decision: 'ask' } };
+    }
+    const decision = askClient(root, conversationId, toolCall, danger);
+    decided.set(key, decision);
+    return { mine: true, decision: await decision };
+  }
+
+  async function askClient(root, conversationId, toolCall, danger) {
+    const cmd = String(toolCall?.args?.CommandLine ?? '');
+    const id = \`agy-acp-proxy-\${++ownSeq}\`;
+    const answer = new Promise((resolve) => asks.set(id, resolve));
+    log(\`сессия \${root}: спрашиваем про команду субагента \${conversationId.slice(0, 8)} (\${danger}): \${cmd}\`);
+    toClient({
+      jsonrpc: '2.0',
+      id,
+      method: 'session/request_permission',
+      params: {
+        sessionId: root,
+        toolCall: {
+          toolCallId: \`subagent-\${toolCall?.id ?? id}\`,
+          title: \`Субагент \${conversationId.slice(0, 8)}: \${cmd}\`,
+          kind: 'execute',
+          status: 'pending',
+          rawInput: { command: cmd, cwd: toolCall?.args?.Cwd, reason: danger },
+        },
+        options: [
+          { optionId: 'allow', name: 'Разрешить', kind: 'allow_once' },
+          { optionId: 'reject', name: 'Запретить', kind: 'reject_once' },
+        ],
+      },
+    });
+    const msg = await answer;
+    const allowed = msg.result?.outcome?.outcome === 'selected' && msg.result.outcome.optionId === 'allow';
+    log(\`сессия \${root}: команда субагента \${allowed ? 'разрешена' : 'запрещена'}: \${cmd}\`);
+    return allowed
+      ? { decision: 'allow', reason: 'Разрешено пользователем в bb' }
+      : { decision: 'deny', reason: 'Пользователь запретил эту команду. Не повторяй её; предложи другой путь или спроси родительского агента.' };
+  }
+
+  function dropAsks() {
+    for (const resolve of asks.values()) resolve({ result: { outcome: { outcome: 'cancelled' } } });
+    asks.clear();
+  }
+
+  const sock = sockDir ? listen(sockDir, onHook) : null;
+  input.on('end', () => {
+    dropAsks();
+    agent.kill('SIGTERM');
+  });
+  agent.on('exit', (code, signal) => {
+    log(\`агент завершился: code=\${code} signal=\${signal}\`);
+    for (const sid of [...holds.keys()]) release(sid, 'агент завершился');
+    for (const [sid, turn] of [...turns.entries()]) {
+      if (turn.stashed401 && turn.lastAuthChunk) toClient(turn.lastAuthChunk);
+      finishTurn(sid, turn.pendingResponse);
+    }
+    dropAsks();
+    sock?.close();
+    onExit?.();
+    process.exitCode = code ?? 1;
+    setImmediate(() => process.exit());
+  });
+  log(\`старт: \${command} \${args.join(' ')}\`);
+  return { agent };
+}
+`;
+
+export const AGY_ACP_PROXY_MJS = `#!/usr/bin/env node
+// Точка входа встроенного agy-acp-proxy [-- <команда агента> ...].
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { startProxy } from './proxy.mjs';
+import { startLocalCloudCodeRelay } from './relay-bridge.mjs';
+
+const argv = process.argv.slice(2);
+const sep = argv.indexOf('--');
+const [command, ...args] = sep >= 0 ? argv.slice(sep + 1) : [join(homedir(), '.local/bin/agy'), 'acp'];
+const env = process.env;
+const ms = (name, def) => (env[name] ? Number(env[name]) * 1000 : def);
+const logFile = env.AGY_PROXY_LOG ?? join(homedir(), '.cache/agy-acp-proxy/proxy.log');
+const earlyLog = (text) => {
+  try {
+    mkdirSync(dirname(logFile), { recursive: true });
+    appendFileSync(logFile, \`\${new Date().toISOString()} [\${process.pid}] \${text}\\n\`);
+  } catch {}
+};
+
+let activeSessionKey = null;
+const localRelay = await startLocalCloudCodeRelay({
+  relayUrl: env.BB_AGY_RELAY_URL,
+  hubToken: env.BB_AGY_HUB_TOKEN,
+  getSessionKey: () => activeSessionKey,
+  log: earlyLog,
+}).catch((err) => {
+  earlyLog(\`не удалось поднять локальный relay CLOUD_CODE_URL: \${err?.message ?? err}\`);
+  return null;
+});
+
+startProxy({
+  command,
+  args,
+  brainDir: env.AGY_BRAIN_DIR ?? join(homedir(), '.gemini/antigravity-cli/brain'),
+  logFile,
+  pollMs: ms('AGY_PROXY_POLL_SEC', 2000),
+  settleMs: ms('AGY_PROXY_SETTLE_SEC', 1000),
+  quietMs: ms('AGY_PROXY_QUIET_SEC', 5000),
+  sockDir: env.AGY_PROXY_SOCK_DIR ?? join(homedir(), '.cache/agy-acp-proxy/sock'),
+  defaultMode: env.AGY_PROXY_MODE ?? 'auto',
+  idleHoldMs: ms('AGY_PROXY_IDLE_SEC', 15 * 60_000),
+  maxHoldMs: ms('AGY_PROXY_MAX_HOLD_SEC', 4 * 60 * 60_000),
+  maxAuthRetries: env.AGY_PROXY_AUTH_RETRIES !== undefined ? Number(env[ 'AGY_PROXY_AUTH_RETRIES' ]) : 2,
+  authRetryMs: ms('AGY_PROXY_AUTH_RETRY_SEC', 2000),
+  extraEnv: localRelay ? { CLOUD_CODE_URL: localRelay.url } : {},
+  onSessionActive: (sid) => { activeSessionKey = sid; },
+  onExit: () => localRelay?.close(),
+});
+`;
