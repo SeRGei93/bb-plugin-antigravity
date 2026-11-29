@@ -71,9 +71,11 @@ export function decidePermissionRequest({ mode, params, storedTool, sessionCwd }
     if (!cmd.trim()) {
       return { autoApprove: false, preferAlways: false, reason: 'unknown-command' };
     }
+    // В Auto сам BypassSandbox для безопасных команд чтения/сборки (когда Seatbelt закрыл доступ к соседней папке)
+    // не требует ручного подтверждения — проверяем разрушительность самой команды.
     const danger = dangerOf({
       name: 'run_command',
-      args: { CommandLine: cmd, BypassSandbox: rawInput.BypassSandbox },
+      args: { CommandLine: cmd },
     });
     if (danger) {
       return { autoApprove: false, preferAlways: false, reason: \`dangerous:\${danger}\` };

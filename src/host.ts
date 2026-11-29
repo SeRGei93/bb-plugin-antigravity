@@ -229,6 +229,10 @@ export async function rewriteBridgeRequestLine(
       displayName: typeof baseLaunch["displayName"] === "string" ? baseLaunch["displayName"] : "Antigravity",
       command: resolvedAgy ?? (settings.agyExecutable.trim() || "agy"),
       args: ["acp"],
+      permissionCli: {
+        full: ["--dangerously-skip-permissions"],
+        insertAfterArgs: 1,
+      },
       env: baseEnv,
     };
     return applyProviderOptions(providerOptions);
@@ -254,6 +258,10 @@ export async function rewriteBridgeRequestLine(
     displayName: typeof baseLaunch["displayName"] === "string" ? baseLaunch["displayName"] : "Antigravity",
     command: process.execPath,
     args: [runtime.proxyScript, "--", resolvedAgy, "acp"],
+    permissionCli: {
+      full: ["--dangerously-skip-permissions"],
+      insertAfterArgs: 4,
+    },
     env: proxyEnv,
   };
 

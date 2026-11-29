@@ -336,6 +336,7 @@ describe("Встроенный agy-acp-proxy и хук субагентов", ()
             rawInput: {
               CommandLine:
                 "ls -la /Users/ilya/code/bb-polza/screenshots/ && git -C /Users/ilya/code/bb-polza fetch --dry-run",
+              BypassSandbox: true,
             },
           },
         },

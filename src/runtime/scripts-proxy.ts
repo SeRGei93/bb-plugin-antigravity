@@ -19,29 +19,14 @@ const CONTINUE_PROMPT = [
   },
 ];
 
-export function startProxy({
-  command,
-  args,
-  brainDir,
-  logFile,
-  pollMs = 2000,
-  quietMs = 5000,
-  idleHoldMs = 15 * 60_000,
-  maxHoldMs = 4 * 60 * 60_000,
-  settleMs = 1000,
-  defaultMode = 'auto',
-  initialPermissionMode = 'auto',
-  liveModesDir = '',
-  bbThreadId = '',
-  maxAuthRetries = 2,
-  authRetryMs = 2000,
-  sockDir,
-  extraEnv = {},
-  onSessionActive,
-  onExit,
-  input = process.stdin,
-  output = process.stdout,
-}) {
+export function startProxy(opts) {
+  const {
+    command, args, brainDir, logFile, pollMs = 2000, quietMs = 5000,
+    idleHoldMs = 15 * 60_000, maxHoldMs = 4 * 60 * 60_000, settleMs = 1000,
+    defaultMode = 'auto', initialPermissionMode = 'auto', liveModesDir = '', bbThreadId = '',
+    maxAuthRetries = 2, authRetryMs = 2000, sockDir, extraEnv = {},
+    onSessionActive, onExit, input = process.stdin, output = process.stdout,
+  } = opts;
   const since = Math.floor(Date.now() / 1000) * 1000;
   if (logFile) {
     try { mkdirSync(dirname(logFile), { recursive: true }); } catch {}
