@@ -396,6 +396,8 @@ export async function fetchAccountProfileAndQuota(args: {
   const authHeaders = {
     authorization: `Bearer ${args.accessToken}`,
     "content-type": "application/json",
+    "user-agent":
+      "antigravity/cli/1.5.20 (aidev_client; os_type=darwin; arch=arm64; auth_method=consumer)",
   };
 
   const [userInfoRes, loadRes] = await Promise.all([

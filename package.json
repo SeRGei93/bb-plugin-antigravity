@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-antigravity",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Google Antigravity (agy acp) provider for bb with server relay, multi-account quota pool, background-task hold proxy, and usage windows.",
   "license": "MIT",
   "repository": {
