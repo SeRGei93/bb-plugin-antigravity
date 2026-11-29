@@ -355,6 +355,9 @@ export default async function plugin(bb: BbPluginApi) {
         "Не удалось обнаружить OAuth-клиент Antigravity ни на одной подключённой машине с установленным `agy`.",
       );
     },
+    setHostLivePermissionMode: async (hostId, threadId, permissionMode) => {
+      await host.call("setLivePermissionMode", { threadId, permissionMode }, { hostId });
+    },
   });
 
   bb.cli.register(

@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { ACTIVITY_MJS, DANGER_MJS, PERMISSION_MJS } from "./scripts-core.js";
 import { AGY_CLAUDE_HOOKS_BRIDGE_MJS, AGY_PERMISSION_HOOK_MJS } from "./scripts-hooks.js";
 import { PROMPT_IMAGES_MJS } from "./scripts-images.js";
-import { AGY_ACP_PROXY_MJS, PROXY_MJS } from "./scripts-proxy.js";
+import { AGY_ACP_PROXY_MJS, POLICY_MJS } from "./scripts-policy.js";
+import { PROXY_MJS } from "./scripts-proxy.js";
 import { RELAY_BRIDGE_MJS } from "./scripts-relay.js";
 
 export interface RuntimePaths {
@@ -19,6 +20,7 @@ const FILES: ReadonlyArray<{ name: string; content: string; executable?: boolean
   { name: "permission.mjs", content: PERMISSION_MJS },
   { name: "activity.mjs", content: ACTIVITY_MJS },
   { name: "prompt-images.mjs", content: PROMPT_IMAGES_MJS },
+  { name: "policy.mjs", content: POLICY_MJS },
   { name: "relay-bridge.mjs", content: RELAY_BRIDGE_MJS },
   { name: "proxy.mjs", content: PROXY_MJS },
   { name: "agy-acp-proxy.mjs", content: AGY_ACP_PROXY_MJS, executable: true },

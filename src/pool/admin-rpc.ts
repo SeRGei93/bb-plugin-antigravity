@@ -23,6 +23,11 @@ export interface AdminRpcDeps {
     upstreamBaseUrl: string;
   }>;
   resolveOAuthClient: (signal?: AbortSignal) => Promise<OAuthClientParams>;
+  setHostLivePermissionMode: (
+    hostId: string,
+    threadId: string,
+    permissionMode: "accept-edits" | "auto" | "full",
+  ) => Promise<void>;
 }
 
 export function registerAntigravityAdminRpc(deps: AdminRpcDeps): void {
@@ -150,6 +155,15 @@ export function registerAntigravityAdminRpc(deps: AdminRpcDeps): void {
       }
       notifyUpdated();
       return { accounts: deps.pool.listAccounts() };
+    },
+
+    async "session.setLivePermissionMode"(input) {
+      const thread = await deps.bb.sdk.threads.get({ threadId: input.threadId });
+      if (thread.environmentId !== null) {
+        const env = await deps.bb.sdk.environments.get({ environmentId: thread.environmentId });
+        await deps.setHostLivePermissionMode(env.hostId, input.threadId, input.permissionMode);
+      }
+      return { ok: true };
     },
   });
 }

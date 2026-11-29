@@ -1,4 +1,4 @@
-// Основной цикл ACP-прокси и CLI-обёртка.
+// Основной цикл ACP-прокси между BB и agy acp.
 
 export const PROXY_MJS = `// ACP-прокси между клиентом (bb) и агентом (agy acp).
 import { spawn } from 'node:child_process';
@@ -7,6 +7,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { busyReasons, rootOf, stepCount } from './activity.mjs';
 import { listen } from './permission.mjs';
+import { decidePermissionRequest, pickAllowOptionId, readLivePermissionMode } from './policy.mjs';
 import { normalizePrompt } from './prompt-images.mjs';
 
 const AUTH_401_RE = /^\\s*⚠\\s*UNAUTHENTICATED\\s*\\(code\\s+401\\):/;
@@ -29,6 +30,9 @@ export function startProxy({
   maxHoldMs = 4 * 60 * 60_000,
   settleMs = 1000,
   defaultMode = 'auto',
+  initialPermissionMode = 'auto',
+  liveModesDir = '',
+  bbThreadId = '',
   maxAuthRetries = 2,
   authRetryMs = 2000,
   sockDir,
@@ -59,15 +63,46 @@ export function startProxy({
   const turns = new Map();
   const sessionOpen = new Map();
   const sessionCwds = new Map();
+  const sessionAvailableModes = new Map();
+  const sessionAppliedMode = new Map();
   const ownIds = new Set();
   let ownSeq = 0;
   const sessions = new Set();
   const asks = new Map();
   const decided = new Map();
   const openTools = new Map();
+  const toolMeta = new Map();
   const holds = new Map();
 
   const toolsOf = (sid) => openTools.get(sid) ?? openTools.set(sid, new Map()).get(sid);
+  const metaOf = (sid) => toolMeta.get(sid) ?? toolMeta.set(sid, new Map()).get(sid);
+  const currentPermissionMode = () => readLivePermissionMode(liveModesDir, bbThreadId, initialPermissionMode);
+
+  function desiredAgyModeForPermission() {
+    if (!defaultMode) return '';
+    if (defaultMode === 'plan') return 'plan';
+    const perm = currentPermissionMode();
+    if (perm === 'accept-edits') return 'accept-edits';
+    return defaultMode;
+  }
+
+  function syncLiveModeToAgent() {
+    const targetMode = desiredAgyModeForPermission();
+    if (!targetMode || targetMode === 'plan') return;
+    for (const sid of sessions) {
+      const avail = sessionAvailableModes.get(sid);
+      if (avail && !avail.some((m) => m.id === targetMode)) continue;
+      if (sessionAppliedMode.get(sid) === targetMode) continue;
+      sessionAppliedMode.set(sid, targetMode);
+      const id = \`agy-acp-proxy-\${++ownSeq}\`;
+      ownIds.add(id);
+      toAgent({ jsonrpc: '2.0', id, method: 'session/set_mode', params: { sessionId: sid, modeId: targetMode } });
+      log(\`сессия \${sid}: живое переключение режима агента → \${targetMode}\`);
+    }
+  }
+
+  const liveModeTimer = liveModesDir && bbThreadId ? setInterval(syncLiveModeToAgent, 750) : null;
+  liveModeTimer?.unref?.();
 
   function clearTurnTimers(turn) {
     if (!turn) return;
@@ -82,6 +117,7 @@ export function startProxy({
     clearTurnTimers(turn);
     turns.delete(sid);
     openTools.delete(sid);
+    toolMeta.delete(sid);
     if (response) toClient(response);
   }
 
@@ -163,6 +199,14 @@ export function startProxy({
     }
 
     if (u.sessionUpdate !== 'tool_call' && u.sessionUpdate !== 'tool_call_update') return true;
+    if (u.toolCallId) {
+      const prev = metaOf(sid).get(u.toolCallId);
+      metaOf(sid).set(u.toolCallId, {
+        title: u.title ?? prev?.title,
+        kind: u.kind ?? prev?.kind,
+        rawInput: u.rawInput ?? u.args ?? prev?.rawInput,
+      });
+    }
     const tools = toolsOf(sid);
     const title = String(u.title ?? u.toolCallId ?? '');
     const daemon = (u.rawInput ?? u.args)?.IsDaemon === true || title.includes('mcp_bb-bridge_bb_workflow_result');
@@ -226,21 +270,27 @@ export function startProxy({
       sessions.add(sid);
       onSessionActive?.(sid);
     }
-    if (!defaultMode) return msg;
+    const targetMode = desiredAgyModeForPermission();
+    if (!targetMode) return msg;
     const modes = msg.result?.modes;
-    if (!sid || !modes?.availableModes?.some((m) => m.id === defaultMode) || modes.currentModeId === defaultMode) return msg;
+    if (sid && Array.isArray(modes?.availableModes)) {
+      sessionAvailableModes.set(sid, modes.availableModes);
+    }
+    if (!sid || !modes?.availableModes?.some((m) => m.id === targetMode)) return msg;
+    sessionAppliedMode.set(sid, targetMode);
+    if (modes.currentModeId === targetMode) return msg;
     const id = \`agy-acp-proxy-\${++ownSeq}\`;
     ownIds.add(id);
-    toAgent({ jsonrpc: '2.0', id, method: 'session/set_mode', params: { sessionId: sid, modeId: defaultMode } });
-    log(\`сессия \${sid}: режим \${modes.currentModeId} → \${defaultMode}\`);
+    toAgent({ jsonrpc: '2.0', id, method: 'session/set_mode', params: { sessionId: sid, modeId: targetMode } });
+    log(\`сессия \${sid}: режим \${modes.currentModeId} → \${targetMode}\`);
     const nextConfigOptions = Array.isArray(msg.result?.configOptions)
-      ? msg.result.configOptions.map((opt) => (opt?.id === 'mode' ? { ...opt, currentValue: defaultMode } : opt))
+      ? msg.result.configOptions.map((opt) => (opt?.id === 'mode' ? { ...opt, currentValue: targetMode } : opt))
       : msg.result?.configOptions;
     return {
       ...msg,
       result: {
         ...msg.result,
-        modes: { ...modes, currentModeId: defaultMode },
+        modes: { ...modes, currentModeId: targetMode },
         ...(nextConfigOptions !== undefined ? { configOptions: nextConfigOptions } : {}),
       },
     };
@@ -283,12 +333,34 @@ export function startProxy({
     }, settleMs);
   }
 
+  function maybeAutoApprovePermission(msg) {
+    const sid = msg.params?.sessionId;
+    const tcId = msg.params?.toolCall?.toolCallId;
+    const storedTool = sid && tcId ? metaOf(sid).get(tcId) : undefined;
+    const mode = currentPermissionMode();
+    const verdict = decidePermissionRequest({
+      mode,
+      params: msg.params,
+      storedTool,
+      sessionCwd: sid ? sessionCwds.get(sid) : undefined,
+    });
+    if (!verdict.autoApprove) return false;
+    const optionId = pickAllowOptionId(msg.params?.options, verdict.preferAlways);
+    if (!optionId) return false;
+    log(\`сессия \${sid ?? '?'}: авто-одобрение (\${mode}/\${verdict.reason}) → \${optionId}\`);
+    toAgent({ jsonrpc: '2.0', id: msg.id, result: { outcome: { outcome: 'selected', optionId } } });
+    return true;
+  }
+
   createInterface({ input: agent.stdout }).on('line', (line) => {
     let msg;
     try {
       msg = JSON.parse(line);
     } catch {
       output.write(line + '\\n');
+      return;
+    }
+    if (msg.method === 'session/request_permission' && msg.id !== undefined && maybeAutoApprovePermission(msg)) {
       return;
     }
     if (msg.method === 'session/update' && !trackUpdate(msg)) return;
@@ -310,6 +382,7 @@ export function startProxy({
       sessionOpen.set(msg.id, { sid, cwd: msg.params?.cwd });
     }
     if (msg.method === 'session/prompt') {
+      syncLiveModeToAgent();
       const normalizedPrompt = normalizePrompt(msg.params?.prompt, sessionCwds.get(sid), log);
       msg = { ...msg, params: { ...msg.params, prompt: normalizedPrompt } };
       if (holds.has(sid)) release(sid, 'новый ход клиента');
@@ -355,6 +428,9 @@ export function startProxy({
   async function onHook({ conversationId, toolCall, danger }) {
     const root = rootOf(brainDir, sessions, conversationId);
     if (!root) return { mine: false };
+    if (currentPermissionMode() === 'full') {
+      return { mine: true, decision: { decision: 'allow', reason: 'Режим Full access в bb' } };
+    }
     if (root === conversationId) return { mine: true, decision: { decision: 'ask' } };
     const key = \`\${conversationId}/\${toolCall?.id}\`;
     if (decided.has(key)) return { mine: true, decision: await decided.get(key) };
@@ -407,10 +483,12 @@ export function startProxy({
 
   const sock = sockDir ? listen(sockDir, onHook) : null;
   input.on('end', () => {
+    if (liveModeTimer) clearInterval(liveModeTimer);
     dropAsks();
     agent.kill('SIGTERM');
   });
   agent.on('exit', (code, signal) => {
+    if (liveModeTimer) clearInterval(liveModeTimer);
     log(\`агент завершился: code=\${code} signal=\${signal}\`);
     for (const sid of [...holds.keys()]) release(sid, 'агент завершился');
     for (const [sid, turn] of [...turns.entries()]) {
@@ -426,56 +504,4 @@ export function startProxy({
   log(\`старт: \${command} \${args.join(' ')}\`);
   return { agent };
 }
-`;
-
-export const AGY_ACP_PROXY_MJS = `#!/usr/bin/env node
-// Точка входа встроенного agy-acp-proxy [-- <команда агента> ...].
-import { appendFileSync, mkdirSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { startProxy } from './proxy.mjs';
-import { startLocalCloudCodeRelay } from './relay-bridge.mjs';
-
-const argv = process.argv.slice(2);
-const sep = argv.indexOf('--');
-const [command, ...args] = sep >= 0 ? argv.slice(sep + 1) : [join(homedir(), '.local/bin/agy'), 'acp'];
-const env = process.env;
-const ms = (name, def) => (env[name] ? Number(env[name]) * 1000 : def);
-const logFile = env.AGY_PROXY_LOG ?? join(homedir(), '.cache/agy-acp-proxy/proxy.log');
-const earlyLog = (text) => {
-  try {
-    mkdirSync(dirname(logFile), { recursive: true });
-    appendFileSync(logFile, \`\${new Date().toISOString()} [\${process.pid}] \${text}\\n\`);
-  } catch {}
-};
-
-let activeSessionKey = null;
-const localRelay = await startLocalCloudCodeRelay({
-  relayUrl: env.BB_AGY_RELAY_URL,
-  hubToken: env.BB_AGY_HUB_TOKEN,
-  getSessionKey: () => activeSessionKey,
-  log: earlyLog,
-}).catch((err) => {
-  earlyLog(\`не удалось поднять локальный relay CLOUD_CODE_URL: \${err?.message ?? err}\`);
-  return null;
-});
-
-startProxy({
-  command,
-  args,
-  brainDir: env.AGY_BRAIN_DIR ?? join(homedir(), '.gemini/antigravity-cli/brain'),
-  logFile,
-  pollMs: ms('AGY_PROXY_POLL_SEC', 2000),
-  settleMs: ms('AGY_PROXY_SETTLE_SEC', 1000),
-  quietMs: ms('AGY_PROXY_QUIET_SEC', 5000),
-  sockDir: env.AGY_PROXY_SOCK_DIR ?? join(homedir(), '.cache/agy-acp-proxy/sock'),
-  defaultMode: env.AGY_PROXY_MODE ?? 'auto',
-  idleHoldMs: ms('AGY_PROXY_IDLE_SEC', 15 * 60_000),
-  maxHoldMs: ms('AGY_PROXY_MAX_HOLD_SEC', 4 * 60 * 60_000),
-  maxAuthRetries: env.AGY_PROXY_AUTH_RETRIES !== undefined ? Number(env[ 'AGY_PROXY_AUTH_RETRIES' ]) : 2,
-  authRetryMs: ms('AGY_PROXY_AUTH_RETRY_SEC', 2000),
-  extraEnv: localRelay ? { CLOUD_CODE_URL: localRelay.url } : {},
-  onSessionActive: (sid) => { activeSessionKey = sid; },
-  onExit: () => localRelay?.close(),
-});
 `;

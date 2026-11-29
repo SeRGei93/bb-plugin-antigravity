@@ -1,9 +1,10 @@
 import "./src/app.css";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   definePluginApp,
   experimental_copyToClipboard as copyToClipboard,
   useBbNavigate,
+  useComposer,
   useRealtime,
   useRealtimeConnectionState,
   useRpc,
@@ -378,6 +379,29 @@ function AntigravityPoolSettingsSection() {
   );
 }
 
+function LivePermissionSyncBanner() {
+  const composer = useComposer();
+  const rpc = useRpc<typeof antigravityAdminRpcContract>();
+  const scope = composer.scope;
+  const threadId = scope.kind === "thread" ? scope.threadId : null;
+  const providerId = composer.selection?.providerId ?? null;
+  const permissionMode = composer.selection?.permissionMode ?? null;
+  const lastSyncedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!threadId || providerId !== "antigravity") return;
+    if (permissionMode !== "accept-edits" && permissionMode !== "auto" && permissionMode !== "full") {
+      return;
+    }
+    const key = `${threadId}:${permissionMode}`;
+    if (lastSyncedRef.current === key) return;
+    lastSyncedRef.current = key;
+    void rpc.call("session.setLivePermissionMode", { threadId, permissionMode }).catch(() => {});
+  }, [threadId, providerId, permissionMode, rpc]);
+
+  return null;
+}
+
 export default definePluginApp((app) => {
   app.slots.settingsSection({
     id: "account-pool",
@@ -385,5 +409,10 @@ export default definePluginApp((app) => {
     description:
       "Серверный пул OAuth-аккаунтов Antigravity: хранит токены на BB-сервере, проксирует трафик всех подключённых машин без локального VPN и автоматически переключает аккаунты при 429 или исчерпании квоты.",
     component: AntigravityPoolSettingsSection,
+  });
+  app.composer.customize({
+    id: "live-permission-sync",
+    scopes: ["thread"],
+    banners: [{ id: "sync", component: LivePermissionSyncBanner }],
   });
 });

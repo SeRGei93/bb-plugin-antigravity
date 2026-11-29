@@ -5,6 +5,7 @@ export const ANTIGRAVITY_PROVIDER_ID = "antigravity";
 export const ANTIGRAVITY_DIALECT_ID = "antigravity";
 export const DEFAULT_SOCK_DIR_REL = ".cache/agy-acp-proxy/sock";
 export const DEFAULT_LOG_DIR_REL = ".cache/agy-acp-proxy";
+export const DEFAULT_LIVE_MODES_DIR_REL = ".cache/agy-acp-proxy/live-modes";
 
 export const antigravitySessionModeValues = ["auto", "accept-edits", "default", "plan", "off"] as const;
 export type AntigravitySessionMode = (typeof antigravitySessionModeValues)[number];
@@ -108,5 +109,16 @@ export const antigravityHostContract = defineRpcContract({
       secretCandidates: z.array(z.string()),
     }),
     experimental_retryable: true,
+  },
+  setLivePermissionMode: {
+    input: z
+      .object({
+        threadId: z.string().min(1),
+        permissionMode: z.enum(["accept-edits", "auto", "full"]),
+      })
+      .strict(),
+    output: z.object({
+      ok: z.boolean(),
+    }),
   },
 });

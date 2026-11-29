@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, describe, expect, it } from "vitest";
 import { materializeRuntime } from "./runtime/materialize.js";
+import { writeLivePermissionModeFile } from "./host.js";
+import { DEFAULT_LIVE_MODES_DIR_REL } from "./contract.js";
 
 const FAKE_ACP_AGENT = `#!/usr/bin/env node
 import { createInterface } from 'node:readline';
@@ -293,5 +295,105 @@ describe("Встроенный agy-acp-proxy и хук субагентов", ()
       data: pngBytes.toString("base64"),
     });
     c.close();
+  });
+
+  it("в режиме auto сам одобряет безопасные чтения/ls вне воркспейса, спрашивает про git push/rm -rf и подхватывает Full access на лету", async () => {
+    const root = makeTmp();
+    const runtime = materializeRuntime(join(root, "runtime"));
+    const policy = (await import(join(runtime.runtimeDir, "policy.mjs"))) as {
+      decidePermissionRequest: (args: {
+        mode: string;
+        params: Record<string, unknown>;
+        storedTool?: Record<string, unknown>;
+        sessionCwd?: string;
+      }) => { autoApprove: boolean; preferAlways: boolean; reason: string };
+      readLivePermissionMode: (dir: string, threadId: string, fallback?: string) => string;
+    };
+
+    const cwd = "/Users/ilya/code/backend-services";
+
+    // 1. В auto безопасный просмотр чужой директории и ls/git fetch --dry-run одобряются без всплывашек
+    expect(
+      policy.decidePermissionRequest({
+        mode: "auto",
+        sessionCwd: cwd,
+        params: {
+          toolCall: {
+            title: "Listed files in /Users/ilya/code/bb-polza/screenshots/",
+            kind: "read",
+          },
+        },
+      }).autoApprove,
+    ).toBe(true);
+
+    expect(
+      policy.decidePermissionRequest({
+        mode: "auto",
+        sessionCwd: cwd,
+        params: {
+          toolCall: {
+            kind: "execute",
+            rawInput: {
+              CommandLine:
+                "ls -la /Users/ilya/code/bb-polza/screenshots/ && git -C /Users/ilya/code/bb-polza fetch --dry-run",
+            },
+          },
+        },
+      }),
+    ).toEqual({ autoApprove: true, preferAlways: false, reason: "auto-safe-command" });
+
+    // 2. В auto опасные команды и запись вне воркспейса требуют подтверждения пользователя
+    expect(
+      policy.decidePermissionRequest({
+        mode: "auto",
+        sessionCwd: cwd,
+        params: {
+          toolCall: {
+            kind: "execute",
+            rawInput: { CommandLine: "git push origin main" },
+          },
+        },
+      }).autoApprove,
+    ).toBe(false);
+
+    expect(
+      policy.decidePermissionRequest({
+        mode: "auto",
+        sessionCwd: cwd,
+        params: {
+          toolCall: {
+            kind: "edit",
+            rawInput: { Path: "/Users/ilya/code/bb-antigravity/README.md", Content: "# Hi" },
+          },
+        },
+      }).autoApprove,
+    ).toBe(false);
+
+    // 3. Старт в accept-edits -> живое переключение на full посреди хода
+    const liveDir = join(root, DEFAULT_LIVE_MODES_DIR_REL);
+    writeLivePermissionModeFile(root, "thr_live_1", "accept-edits");
+    expect(policy.readLivePermissionMode(liveDir, "thr_live_1", "auto")).toBe("accept-edits");
+    expect(
+      policy.decidePermissionRequest({
+        mode: policy.readLivePermissionMode(liveDir, "thr_live_1", "auto"),
+        sessionCwd: cwd,
+        params: { toolCall: { kind: "execute", rawInput: { CommandLine: "ls -la" } } },
+      }).autoApprove,
+    ).toBe(false);
+
+    writeLivePermissionModeFile(root, "thr_live_1", "full");
+    expect(policy.readLivePermissionMode(liveDir, "thr_live_1", "auto")).toBe("full");
+    expect(
+      policy.decidePermissionRequest({
+        mode: policy.readLivePermissionMode(liveDir, "thr_live_1", "auto"),
+        sessionCwd: cwd,
+        params: {
+          toolCall: {
+            kind: "edit",
+            rawInput: { Path: "/Users/ilya/code/bb-antigravity/README.md", Content: "# Hi" },
+          },
+        },
+      }),
+    ).toEqual({ autoApprove: true, preferAlways: true, reason: "full-access" });
   });
 });

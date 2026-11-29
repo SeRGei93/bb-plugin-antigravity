@@ -1,3 +1,4 @@
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
@@ -11,6 +12,7 @@ import {
 } from "@get-bb/plugin-sdk/provider-bridge/acp";
 import {
   ANTIGRAVITY_DIALECT_ID,
+  DEFAULT_LIVE_MODES_DIR_REL,
   DEFAULT_LOG_DIR_REL,
   DEFAULT_SOCK_DIR_REL,
   antigravityBridgeSettingsSchema,
@@ -61,6 +63,25 @@ function toStringRecord(value: unknown): Record<string, string> {
     if (typeof val === "string") out[key] = val;
   }
   return out;
+}
+
+export function writeLivePermissionModeFile(
+  homeDir: string,
+  threadId: string,
+  permissionMode: "accept-edits" | "auto" | "full",
+): void {
+  const safeId = threadId.replace(/[^A-Za-z0-9_-]/g, "_");
+  if (!safeId) return;
+  try {
+    const dir = join(homeDir, DEFAULT_LIVE_MODES_DIR_REL);
+    mkdirSync(dir, { recursive: true });
+    const target = join(dir, `${safeId}.json`);
+    const tmp = `${target}.tmp.${process.pid}.${Date.now()}`;
+    writeFileSync(tmp, JSON.stringify({ permissionMode, updatedAt: Date.now() }), "utf8");
+    renameSync(tmp, target);
+  } catch {
+    // не роняем запуск/ход из-за файловой ошибки кэша
+  }
 }
 
 const SESSION_LAUNCH_METHODS = new Set([
@@ -126,8 +147,16 @@ export async function rewriteBridgeRequestLine(
   }
 
   const params = msg["params"];
+  const home = options?.homeDir ?? homedir();
   const hasNestedOptions = SESSION_LAUNCH_METHODS.has(method) && isRecord(params["options"]);
   const optionsContainer = hasNestedOptions ? { ...(params["options"] as Record<string, unknown>) } : null;
+  const rawPermMode = optionsContainer?.["permissionMode"];
+  if (
+    typeof params["threadId"] === "string" &&
+    (rawPermMode === "accept-edits" || rawPermMode === "auto" || rawPermMode === "full")
+  ) {
+    writeLivePermissionModeFile(home, params["threadId"], rawPermMode);
+  }
   if (optionsContainer && optionsContainer["permissionMode"] === "auto") {
     // ACP-мост BB поддерживает только "accept-edits" (approvalReviewer: "user") и "full".
     optionsContainer["permissionMode"] = "accept-edits";
@@ -205,7 +234,6 @@ export async function rewriteBridgeRequestLine(
     return applyProviderOptions(providerOptions);
   }
 
-  const home = options?.homeDir ?? homedir();
   const runtime = ensureRuntime(options?.dataDir);
   ensureHooksForSession(settings, runtime, home);
   const proxyEnv: Record<string, string> = {
@@ -215,6 +243,8 @@ export async function rewriteBridgeRequestLine(
     AGY_PROXY_MAX_HOLD_SEC: String(settings.maxHoldSec),
     AGY_PROXY_AUTH_RETRIES: String(settings.authRetries),
     AGY_PROXY_SOCK_DIR: baseEnv["AGY_PROXY_SOCK_DIR"] ?? join(home, DEFAULT_SOCK_DIR_REL),
+    AGY_PROXY_LIVE_MODES_DIR: baseEnv["AGY_PROXY_LIVE_MODES_DIR"] ?? join(home, DEFAULT_LIVE_MODES_DIR_REL),
+    ...(typeof params["threadId"] === "string" ? { AGY_PROXY_BB_THREAD_ID: params["threadId"] } : {}),
     AGY_PROXY_LOG: baseEnv["AGY_PROXY_LOG"] ?? join(home, DEFAULT_LOG_DIR_REL, "proxy.log"),
   };
 
@@ -331,6 +361,10 @@ export default experimental_defineHostEntry({
       return discoverInstalledAgyOAuthCandidates({
         agyExecutable: input.agyExecutable,
       });
+    },
+    setLivePermissionMode: async (input) => {
+      writeLivePermissionModeFile(homedir(), input.threadId, input.permissionMode);
+      return { ok: true };
     },
   },
 });
