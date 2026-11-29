@@ -381,11 +381,11 @@ describe("Antigravity Server Relay & Account Pooler", () => {
     expect(formatted.usage.status).toBe("ok");
     if (formatted.usage.status === "ok") {
       expect(formatted.usage.planLabel).toBe("Google AI Ultra");
-      expect(formatted.usage.windows.map((w) => w.kind)).toEqual([
-        "five-hour",
-        "weekly",
-        "five-hour",
-        "weekly",
+      expect(formatted.usage.windows.map((w) => w.label)).toEqual([
+        "Gemini · 5h",
+        "Gemini · 7d",
+        "Claude · 5h",
+        "Claude · 7d",
       ]);
     }
   });

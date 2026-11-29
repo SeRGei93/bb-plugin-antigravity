@@ -15,6 +15,8 @@ import {
   matchMatchingClientSecret,
   type OAuthClientParams,
 } from "./src/pool/oauth.js";
+import { registerAntigravityAdminRpc } from "./src/pool/admin-rpc.js";
+import { POOL_REALTIME_CHANNEL } from "./src/pool/admin-rpc-contract.js";
 import { AntigravityRelayHub } from "./src/pool/relay.js";
 import { AntigravityAccountPool, POOL_MIGRATIONS } from "./src/pool/store.js";
 import { registerAntigravityPoolUsageSource } from "./src/pool/usage-rpc.js";
@@ -169,6 +171,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.background.schedule("pool-quota-refresh", "*/5 * * * *", async () => {
     if (!currentSettings.poolRoutingEnabled) return;
     await pool.refreshAllEnabledQuotas();
+    bb.realtime.publish(POOL_REALTIME_CHANNEL, {});
   });
 
   bb.providers.experimental_contributeEnv(ANTIGRAVITY_PROVIDER_ID, async (ctx) => {
@@ -295,6 +298,65 @@ export default async function plugin(bb: BbPluginApi) {
     providerReg.dispose();
   });
 
+  const discoverOAuthOnHost = async (
+    hostId: string,
+    agyExecutable?: string,
+    signal?: AbortSignal,
+  ): Promise<OAuthClientParams | null> => {
+    const cached = await bb.storage.kv.get<OAuthClientParams>("oauth-client-params");
+    if (cached?.clientId && cached?.clientSecret) return cached;
+    const found = await host.call(
+      "discoverOAuthClient",
+      { ...(agyExecutable ? { agyExecutable } : {}) },
+      { hostId, signal },
+    );
+    if (!found.found || !found.clientId || found.secretCandidates.length === 0) {
+      return null;
+    }
+    const secret = await matchMatchingClientSecret({
+      clientId: found.clientId,
+      ...(found.redirectUri ? { redirectUri: found.redirectUri } : {}),
+      secretCandidates: found.secretCandidates,
+    });
+    if (!secret) return null;
+    const resolved: OAuthClientParams = {
+      clientId: found.clientId,
+      clientSecret: secret,
+      ...(found.redirectUri ? { redirectUri: found.redirectUri } : {}),
+      ...(found.scopes ? { scopes: found.scopes } : {}),
+    };
+    await bb.storage.kv.set("oauth-client-params", resolved);
+    return resolved;
+  };
+
+  registerAntigravityAdminRpc({
+    bb,
+    pool,
+    oauthSessions,
+    getSettingsSnapshot: async () => {
+      const s = await settings.get();
+      return {
+        serverRelayEnabled: s.serverRelayEnabled,
+        poolRoutingEnabled: s.poolRoutingEnabled,
+        switchThresholdPercent: s.switchThresholdPercent,
+        upstreamBaseUrl: s.upstreamBaseUrl || AGY_DEFAULT_UPSTREAM_URL,
+      };
+    },
+    resolveOAuthClient: async (signal) => {
+      const cached = await bb.storage.kv.get<OAuthClientParams>("oauth-client-params");
+      if (cached?.clientId && cached?.clientSecret) return cached;
+      const s = await settings.get();
+      const hosts = await bb.sdk.hosts.list();
+      for (const h of hosts.filter((x) => x.status === "connected")) {
+        const discovered = await discoverOAuthOnHost(h.id, s.agyExecutable.trim() || undefined, signal);
+        if (discovered) return discovered;
+      }
+      throw new Error(
+        "Не удалось обнаружить OAuth-клиент Antigravity ни на одной подключённой машине с установленным `agy`.",
+      );
+    },
+  });
+
   bb.cli.register(
     buildAntigravityCli({
       bb,
@@ -315,32 +377,7 @@ export default async function plugin(bb: BbPluginApi) {
       callHostStatus: (hostId, input, signal) => host.call("status", input, { hostId, signal }),
       callHostSetupHooks: (hostId, input, signal) => host.call("setupHooks", input, { hostId, signal }),
       callHostRemoveHooks: (hostId, signal) => host.call("removeHooks", {}, { hostId, signal }),
-      callDiscoverOAuthClient: async (hostId, agyExecutable, signal) => {
-        const cached = await bb.storage.kv.get<OAuthClientParams>("oauth-client-params");
-        if (cached?.clientId && cached?.clientSecret) return cached;
-        const found = await host.call(
-          "discoverOAuthClient",
-          { ...(agyExecutable ? { agyExecutable } : {}) },
-          { hostId, signal },
-        );
-        if (!found.found || !found.clientId || found.secretCandidates.length === 0) {
-          return null;
-        }
-        const secret = await matchMatchingClientSecret({
-          clientId: found.clientId,
-          ...(found.redirectUri ? { redirectUri: found.redirectUri } : {}),
-          secretCandidates: found.secretCandidates,
-        });
-        if (!secret) return null;
-        const resolved: OAuthClientParams = {
-          clientId: found.clientId,
-          clientSecret: secret,
-          ...(found.redirectUri ? { redirectUri: found.redirectUri } : {}),
-          ...(found.scopes ? { scopes: found.scopes } : {}),
-        };
-        await bb.storage.kv.set("oauth-client-params", resolved);
-        return resolved;
-      },
+      callDiscoverOAuthClient: discoverOAuthOnHost,
     }),
   );
 }

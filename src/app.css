@@ -1,0 +1,296 @@
+.agy-pool-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  color: var(--ink, var(--foreground));
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.agy-pool-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agy-pool-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.agy-pool-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.agy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--card, transparent);
+  color: var(--ink, var(--foreground));
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, opacity 120ms ease, border-color 120ms ease;
+  user-select: none;
+}
+
+.agy-btn:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--ink, currentColor) 7%, var(--canvas, transparent));
+}
+
+.agy-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.agy-btn-primary {
+  background: var(--primary);
+  color: var(--primary-foreground, #fff);
+  border-color: transparent;
+}
+
+.agy-btn-primary:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--primary) 88%, #000);
+}
+
+.agy-btn-danger {
+  color: var(--destructive-text, var(--destructive, #dc2626));
+  border-color: color-mix(in oklch, var(--destructive, #dc2626) 38%, var(--border));
+}
+
+.agy-btn-danger:hover:not(:disabled) {
+  background: color-mix(in oklch, var(--destructive, #dc2626) 12%, transparent);
+}
+
+.agy-btn-sm {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.agy-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card, color-mix(in oklch, var(--ink, currentColor) 3%, var(--canvas, transparent)));
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.agy-card-disabled {
+  opacity: 0.68;
+}
+
+.agy-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.agy-account-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.agy-account-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.agy-account-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink, var(--foreground));
+}
+
+.agy-account-meta {
+  font-size: 12px;
+  color: var(--muted-foreground);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.agy-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--border);
+  background: color-mix(in oklch, var(--ink, currentColor) 5%, transparent);
+  color: var(--muted-foreground);
+}
+
+.agy-pill-ready {
+  color: var(--success, #16a34a);
+  border-color: color-mix(in oklch, var(--success, #16a34a) 35%, var(--border));
+  background: color-mix(in oklch, var(--success, #16a34a) 10%, transparent);
+}
+
+.agy-pill-warn {
+  color: var(--warning-text, var(--warning, #d97706));
+  border-color: color-mix(in oklch, var(--warning, #d97706) 38%, var(--border));
+  background: color-mix(in oklch, var(--warning, #d97706) 11%, transparent);
+}
+
+.agy-pill-error {
+  color: var(--destructive-text, var(--destructive, #dc2626));
+  border-color: color-mix(in oklch, var(--destructive, #dc2626) 38%, var(--border));
+  background: color-mix(in oklch, var(--destructive, #dc2626) 11%, transparent);
+}
+
+.agy-quota-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px 16px;
+}
+
+.agy-quota-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.agy-quota-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.agy-quota-label {
+  font-weight: 500;
+  color: var(--ink, var(--foreground));
+}
+
+.agy-quota-stats {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-variant-numeric: tabular-nums;
+}
+
+.agy-quota-pct {
+  font-weight: 600;
+}
+
+.agy-quota-reset {
+  font-size: 11px;
+  color: var(--subtle-foreground, var(--muted-foreground));
+}
+
+.agy-bar-track {
+  height: 6px;
+  width: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  background: color-mix(in oklch, var(--ink, currentColor) 11%, transparent);
+}
+
+.agy-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 220ms ease;
+  background: var(--primary);
+}
+
+.agy-bar-fill-warn {
+  background: var(--warning, #d97706);
+}
+
+.agy-bar-fill-crit {
+  background: var(--destructive, #dc2626);
+}
+
+.agy-banner {
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.agy-banner-error {
+  border-color: color-mix(in oklch, var(--destructive, #dc2626) 40%, var(--border));
+  background: color-mix(in oklch, var(--destructive, #dc2626) 9%, transparent);
+  color: var(--destructive-text, var(--destructive, #dc2626));
+}
+
+.agy-banner-info {
+  background: color-mix(in oklch, var(--primary) 8%, transparent);
+}
+
+.agy-oauth-box {
+  border: 1px solid color-mix(in oklch, var(--primary) 35%, var(--border));
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: color-mix(in oklch, var(--primary) 5%, var(--card, transparent));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.agy-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.agy-input {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--canvas, transparent);
+  color: var(--ink, var(--foreground));
+  font-size: 12.5px;
+  outline: none;
+}
+
+.agy-input:focus {
+  border-color: var(--primary);
+}
+
+.agy-input-wide {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.agy-empty {
+  padding: 20px 16px;
+  text-align: center;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+}

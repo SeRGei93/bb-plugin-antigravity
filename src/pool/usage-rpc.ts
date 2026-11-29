@@ -130,7 +130,7 @@ export function formatPooledAccountResourceUsage(acc: PooledAccountRecord): z.in
   const q = acc.quota;
   if (q.gemini5h) {
     windows.push({
-      kind: "five-hour",
+      kind: "custom",
       id: "gemini-5h",
       label: "Gemini · 5h",
       usedPercent: q.gemini5h.usedPercent,
@@ -141,9 +141,9 @@ export function formatPooledAccountResourceUsage(acc: PooledAccountRecord): z.in
   }
   if (q.geminiWeekly) {
     windows.push({
-      kind: "weekly",
+      kind: "custom",
       id: "gemini-weekly",
-      label: "Gemini · Weekly",
+      label: "Gemini · 7d",
       usedPercent: q.geminiWeekly.usedPercent,
       resetsAt: q.geminiWeekly.resetsAt,
       model: "gemini",
@@ -152,9 +152,9 @@ export function formatPooledAccountResourceUsage(acc: PooledAccountRecord): z.in
   }
   if (q.claude5h) {
     windows.push({
-      kind: "five-hour",
+      kind: "custom",
       id: "claude-5h",
-      label: "Claude & GPT · 5h",
+      label: "Claude · 5h",
       usedPercent: q.claude5h.usedPercent,
       resetsAt: q.claude5h.resetsAt,
       model: "claude",
@@ -163,9 +163,9 @@ export function formatPooledAccountResourceUsage(acc: PooledAccountRecord): z.in
   }
   if (q.claudeWeekly) {
     windows.push({
-      kind: "weekly",
+      kind: "custom",
       id: "claude-weekly",
-      label: "Claude & GPT · Weekly",
+      label: "Claude · 7d",
       usedPercent: q.claudeWeekly.usedPercent,
       resetsAt: q.claudeWeekly.resetsAt,
       model: "claude",
