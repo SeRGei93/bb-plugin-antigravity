@@ -5,7 +5,7 @@ description: "Manage the Google Antigravity (agy) provider, BB server relay, mul
 
 # Antigravity provider & Account Pool
 
-This plugin registers the `antigravity` agent provider (`agy acp`), routes `CLOUD_CODE_URL` traffic through the BB server so client machines do not need a local VPN, rotates across multiple Google accounts when 5-hour or weekly quotas fill up, and keeps turns open across background commands and subagents.
+This plugin registers the `antigravity` agent provider (`agy acp`), routes `CLOUD_CODE_URL` traffic through the BB server so client machines do not need a local VPN, rotates across multiple Google accounts when 5-hour or weekly quotas fill up, supports thread tip forking (`session/fork`), manual and automatic `/compact`, native `ask_question` forms, a live `/swarm` board tab, CLI `Install` / `agy update` actions, and keeps turns open across background commands and subagents.
 
 ## Account Pool & Relay CLI (`bb antigravity ...`)
 

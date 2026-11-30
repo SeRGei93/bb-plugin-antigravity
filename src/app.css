@@ -294,3 +294,334 @@
   color: var(--muted-foreground);
   font-size: 12.5px;
 }
+
+/* Доска роя (/swarm) */
+.agy-swarm-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--canvas, var(--background));
+  color: var(--ink, var(--foreground));
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.agy-swarm-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 100%;
+  padding: 24px;
+  text-align: center;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+.agy-swarm-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.agy-swarm-title-wrap {
+  min-width: 0;
+}
+
+.agy-swarm-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.agy-swarm-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agy-swarm-subtitle {
+  margin-top: 2px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+.agy-swarm-actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+}
+
+.agy-swarm-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.agy-swarm-plan {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card, transparent);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agy-swarm-plan-title {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.agy-swarm-plan-goal {
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+
+.agy-swarm-plan-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.agy-swarm-plan-group {
+  border: 1px solid color-mix(in oklch, var(--border) 75%, transparent);
+  border-radius: 6px;
+  padding: 7px 9px;
+  font-size: 11.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agy-swarm-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.agy-swarm-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  background: color-mix(in oklch, var(--ink, currentColor) 7%, transparent);
+  color: var(--muted-foreground);
+}
+
+.agy-swarm-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.agy-swarm-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+
+.agy-swarm-link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--ink, var(--foreground));
+  font-size: 11.5px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.agy-swarm-author-btn {
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.agy-swarm-author-btn:hover {
+  text-decoration: underline;
+}
+
+.agy-swarm-roster {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.agy-swarm-member {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--card, transparent);
+  color: var(--ink, var(--foreground));
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.agy-swarm-member:hover {
+  background: color-mix(in oklch, var(--ink, currentColor) 6%, transparent);
+}
+
+.agy-swarm-member-selected {
+  border-color: var(--primary);
+  background: color-mix(in oklch, var(--primary) 10%, transparent);
+}
+
+.agy-swarm-member-killed {
+  opacity: 0.6;
+}
+
+.agy-swarm-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--muted-foreground);
+}
+
+.agy-swarm-dot-running {
+  background: var(--success, #16a34a);
+}
+
+.agy-swarm-dot-waiting {
+  background: var(--warning, #d97706);
+}
+
+.agy-swarm-dot-stopped {
+  background: color-mix(in oklch, var(--muted-foreground) 50%, transparent);
+}
+
+.agy-swarm-model {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--muted-foreground);
+}
+
+.agy-swarm-feed {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agy-swarm-post {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card, transparent);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agy-swarm-post-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.agy-swarm-post-author {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.agy-swarm-seq {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: var(--muted-foreground);
+}
+
+.agy-swarm-post-body {
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.agy-swarm-pill {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.agy-swarm-pill:hover {
+  background: color-mix(in oklch, var(--ink, currentColor) 7%, transparent);
+  color: var(--ink, var(--foreground));
+}
+
+.agy-swarm-pill-title {
+  font-weight: 500;
+  color: var(--ink, var(--foreground));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agy-swarm-pill-meta {
+  flex-shrink: 0;
+  color: var(--muted-foreground);
+}
+
+.agy-swarm-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.agy-swarm-icon-sm {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.agy-swarm-icon-lg {
+  width: 20px;
+  height: 20px;
+  opacity: 0.65;
+}
+
+@keyframes agy-spin-keyframes {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.agy-spin {
+  animation: agy-spin-keyframes 0.9s linear infinite;
+}

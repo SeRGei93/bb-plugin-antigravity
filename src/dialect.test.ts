@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { AvailableModel } from "@get-bb/plugin-sdk/provider-bridge";
 import type { AcpToolCallUpdateEvent } from "@get-bb/plugin-sdk/provider-bridge/acp";
 import {
+  applyThreadCommandDescriptionMessage,
   classifyAntigravityToolCall,
   inferAntigravityToolIdentity,
   normalizeAntigravityCommandEvent,
@@ -163,10 +164,86 @@ describe("Antigravity ACP Dialect", () => {
       supportedReasoningEfforts: [
         { reasoningEffort: "high", label: "High", description: "High" },
         { reasoningEffort: "xhigh", label: "Extra", description: "Extra" },
+        { reasoningEffort: "max", label: "max", description: "max" },
       ],
     };
     const presented = presentAntigravityModel(model);
     expect(presented.description).toContain("Gemini 4");
     expect(presented.supportedReasoningEfforts[1]?.label).toBe("XHigh");
+    expect(presented.supportedReasoningEfforts[2]?.label).toBe("Max");
+  });
+
+  it("отображает toolSummary, бейдж «Вне песочницы», диагностику песочницы и карточки /swarm", () => {
+    const cmdCard = classifyAntigravityToolCall(
+      makeEvent({
+        rawInput: {
+          CommandLine: "git push origin main",
+          toolSummary: "Отправка ветки в удалённый репозиторий",
+          BypassSandbox: true,
+        },
+      }),
+    );
+    expect(cmdCard?.item).toEqual({
+      type: "command",
+      command: "git push origin main",
+      cwd: "",
+    });
+    const pres = cmdCard?.presentation as unknown as Record<string, unknown>;
+    expect(pres["title"]).toBe("Отправка ветки в удалённый репозиторий");
+    expect(pres["subtitle"]).toBe("git push origin main");
+    expect((pres["badge"] as Record<string, unknown>)["label"]).toBe("Вне песочницы");
+
+    // Если в настройках треда выключены краткие описания команд — возвращаем сырую команду в title
+    const deltaMsg = {
+      method: "thread/delta",
+      params: {
+        threadId: "thr_1",
+        deltas: [{ item: cmdCard?.item, presentation: { ...pres } }],
+      },
+    };
+    expect(applyThreadCommandDescriptionMessage(deltaMsg, new Map([["thr_1", false]]))).toBe(true);
+    expect((deltaMsg.params.deltas[0]!.presentation as Record<string, unknown>)["title"]).toBe(
+      "git push origin main",
+    );
+
+    // Ошибка песочницы с пустым выводом не теряется при нормализации
+    const sandboxErr = makeEvent({
+      sessionUpdate: "tool_call_update",
+      kind: "execute",
+      content: [
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text: "There were sandbox errors: network access denied\nCreated At: 2026-11-30T10:00:00Z\nCompleted At: 2026-11-30T10:00:01Z\nCommand exited with code 1.\n\nNo output from the command.",
+          },
+        },
+      ],
+    });
+    expect(parseAntigravityCommandResult(sandboxErr)).toEqual({
+      exitCode: 1,
+      output: "There were sandbox errors: network access denied",
+    });
+
+    // Карточки инструментов /swarm
+    const swarmAdd = classifyAntigravityToolCall(
+      makeEvent({
+        name: "swarm",
+        rawInput: { action: "add", name: "reviewer", n: 2, model: "gemini-4-neon", workspace: "share" },
+      }),
+    );
+    expect(swarmAdd?.item).toMatchObject({ type: "tool", tool: "swarm" });
+    expect((swarmAdd?.presentation as unknown as Record<string, unknown>)["title"]).toBe("@reviewer (2)");
+
+    const postMsg = classifyAntigravityToolCall(
+      makeEvent({
+        name: "post_message",
+        rawInput: { text: "[done] Все миграции проверены\nПодробности ниже", channel: "db" },
+      }),
+    );
+    expect(postMsg?.item).toMatchObject({ type: "tool", tool: "post_message" });
+    expect((postMsg?.presentation as unknown as Record<string, unknown>)["title"]).toBe(
+      "[done] Все миграции проверены",
+    );
   });
 });

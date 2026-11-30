@@ -30,6 +30,16 @@ export interface AdminRpcDeps {
   ) => Promise<void>;
 }
 
+const PREFERRED_PERMISSION_KV_KEY = "preferred-permission-mode";
+const THREAD_PERMISSION_MODES_KV_KEY = "thread-permission-modes";
+const MAX_STORED_THREAD_PERMISSION_MODES = 512;
+
+type StoredPermMode = "accept-edits" | "auto" | "full";
+
+function isStoredPermMode(value: unknown): value is StoredPermMode {
+  return value === "accept-edits" || value === "auto" || value === "full";
+}
+
 export function registerAntigravityAdminRpc(deps: AdminRpcDeps): void {
   const notifyUpdated = () => {
     deps.bb.realtime.publish(POOL_REALTIME_CHANNEL, {});
@@ -157,12 +167,60 @@ export function registerAntigravityAdminRpc(deps: AdminRpcDeps): void {
       return { accounts: deps.pool.listAccounts() };
     },
 
+    async "session.getPermissionState"(input) {
+      const [preferredRaw, threadMapRaw] = await Promise.all([
+        deps.bb.storage.kv.get<unknown>(PREFERRED_PERMISSION_KV_KEY),
+        input.threadId
+          ? deps.bb.storage.kv.get<Record<string, unknown>>(THREAD_PERMISSION_MODES_KV_KEY)
+          : Promise.resolve(undefined),
+      ]);
+      const preferredMode = isStoredPermMode(preferredRaw) ? preferredRaw : null;
+      const rawThreadVal =
+        input.threadId && threadMapRaw && typeof threadMapRaw === "object"
+          ? threadMapRaw[input.threadId]
+          : null;
+      const threadMode = isStoredPermMode(rawThreadVal) ? rawThreadVal : null;
+      return { threadMode, preferredMode };
+    },
+
     async "session.setLivePermissionMode"(input) {
-      const thread = await deps.bb.sdk.threads.get({ threadId: input.threadId });
-      if (thread.environmentId !== null) {
-        const env = await deps.bb.sdk.environments.get({ environmentId: thread.environmentId });
-        await deps.setHostLivePermissionMode(env.hostId, input.threadId, input.permissionMode);
+      await deps.bb.storage.kv.set(PREFERRED_PERMISSION_KV_KEY, input.permissionMode);
+
+      if (input.threadId) {
+        const currentMap =
+          (await deps.bb.storage.kv.get<Record<string, StoredPermMode>>(THREAD_PERMISSION_MODES_KV_KEY)) ?? {};
+        const entries = Object.entries(currentMap).filter(
+          ([k, v]) => k !== input.threadId && isStoredPermMode(v),
+        );
+        entries.push([input.threadId, input.permissionMode]);
+        while (entries.length > MAX_STORED_THREAD_PERMISSION_MODES) {
+          entries.shift();
+        }
+        await deps.bb.storage.kv.set(THREAD_PERMISSION_MODES_KV_KEY, Object.fromEntries(entries));
+
+        try {
+          const detail = (await deps.bb.sdk.threads.get({ threadId: input.threadId })) as unknown as Record<
+            string,
+            unknown
+          >;
+          const thread = (detail["thread"] ?? detail) as Record<string, unknown>;
+          const envId = typeof thread?.["environmentId"] === "string" ? thread["environmentId"] : null;
+          if (envId) {
+            const envDetail = (await deps.bb.sdk.environments.get({ environmentId: envId })) as unknown as Record<
+              string,
+              unknown
+            >;
+            const envObj = (envDetail["environment"] ?? envDetail) as Record<string, unknown>;
+            const hostId = typeof envObj?.["hostId"] === "string" ? envObj["hostId"] : null;
+            if (hostId) {
+              await deps.setHostLivePermissionMode(hostId, input.threadId, input.permissionMode);
+            }
+          }
+        } catch {
+          // игнорируем, если тред уже удалён или машина офлайн
+        }
       }
+
       return { ok: true };
     },
   });

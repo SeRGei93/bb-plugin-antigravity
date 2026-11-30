@@ -8,6 +8,7 @@ import {
   useRealtime,
   useRealtimeConnectionState,
   useRpc,
+  useSettings,
 } from "@get-bb/plugin-sdk/app";
 import {
   POOL_REALTIME_CHANNEL,
@@ -15,6 +16,12 @@ import {
   type antigravityAdminRpcContract,
 } from "./src/pool/admin-rpc-contract.js";
 import { AccountCard } from "./src/ui/AccountCard.js";
+import {
+  SwarmBoardTab,
+  SwarmContextSummary,
+  useSwarmContextSegmentVisible,
+  useSwarmTabVisible,
+} from "./src/ui/SwarmBoard.js";
 
 interface ActiveOAuthFlow {
   sessionId: string;
@@ -379,60 +386,114 @@ function AntigravityPoolSettingsSection() {
   );
 }
 
-const BB_STICKY_PERMISSION_STORAGE_KEY = "bb.promptbox.permission-mode";
+type PermMode = "accept-edits" | "auto" | "full";
 
-function persistStickyPermissionMode(mode: "accept-edits" | "auto" | "full"): void {
-  try {
-    if (typeof window === "undefined" || !window.localStorage) return;
-    const prev = window.localStorage.getItem(BB_STICKY_PERMISSION_STORAGE_KEY);
-    if (prev === mode) return;
-    window.localStorage.setItem(BB_STICKY_PERMISSION_STORAGE_KEY, mode);
-    window.dispatchEvent(
-      new StorageEvent("storage", {
-        key: BB_STICKY_PERMISSION_STORAGE_KEY,
-        oldValue: prev,
-        newValue: mode,
-        storageArea: window.localStorage,
-      }),
-    );
-  } catch {
-    // в окружениях без localStorage игнорируем
-  }
+function isPermMode(value: unknown): value is PermMode {
+  return value === "accept-edits" || value === "auto" || value === "full";
 }
 
 function LivePermissionSyncBanner() {
   const composer = useComposer();
+  const { values: settingsValues } = useSettings();
   const rpc = useRpc<typeof antigravityAdminRpcContract>();
   const scope = composer.scope;
   const threadId = scope.kind === "thread" ? scope.threadId : null;
+  const composerKey = composer.key;
   const providerId = composer.selection?.providerId ?? null;
   const permissionMode = composer.selection?.permissionMode ?? null;
-  const prevByThreadRef = useRef<Map<string, string>>(new Map());
+  const stickyEnabled = settingsValues?.["stickyPermissionMode"] !== false;
+
+  // Храним состояние гидратации каждого экземпляра композера, чтобы:
+  // 1) при открытии вкладки треда восстановить ранее выбранный пользователем Full access через composer.setSelection,
+  // 2) в новом треде применить последний выбранный режим прав,
+  // 3) любое ручное переключение селектора пользователем (в том числе обратно Full access -> Auto) синхронизировать на сервер и хост.
+  const hydratedModeRef = useRef<Map<string, PermMode>>(new Map());
+  const hydratingKeysRef = useRef<Set<string>>(new Set());
+  const applyingModeRef = useRef<Map<string, PermMode>>(new Map());
 
   useEffect(() => {
-    if (providerId !== "antigravity") return;
-    if (permissionMode !== "accept-edits" && permissionMode !== "auto" && permissionMode !== "full") {
-      return;
-    }
-    if (!threadId) {
-      // В композере нового треда просто запоминаем выбор в sticky storage
-      persistStickyPermissionMode(permissionMode);
-      return;
-    }
-    const prev = prevByThreadRef.current.get(threadId);
-    prevByThreadRef.current.set(threadId, permissionMode);
-    if (prev === permissionMode) return;
+    if (providerId !== "antigravity" || !isPermMode(permissionMode)) return;
+    if (scope.kind !== "thread" && scope.kind !== "new-thread") return;
 
-    // При первом открытии вкладки треда не затираем живой Full access старым auto прошлого хода,
-    // но если пользователь реально переключил селектор в открытом треде — синхронизируем и запоминаем для новых тредов.
-    const userChangedInThread = prev !== undefined;
-    if (userChangedInThread) {
-      persistStickyPermissionMode(permissionMode);
+    const applying = applyingModeRef.current.get(composerKey);
+    if (applying) {
+      if (permissionMode === applying) {
+        applyingModeRef.current.delete(composerKey);
+        hydratedModeRef.current.set(composerKey, permissionMode);
+      }
+      return;
     }
-    if (userChangedInThread || permissionMode === "full") {
-      void rpc.call("session.setLivePermissionMode", { threadId, permissionMode }).catch(() => {});
+
+    const hydratedPrev = hydratedModeRef.current.get(composerKey);
+    if (hydratedPrev !== undefined) {
+      if (hydratedPrev === permissionMode) return;
+      // Пользователь явно переключил селектор в открытом композере!
+      hydratedModeRef.current.set(composerKey, permissionMode);
+      void rpc
+        .call("session.setLivePermissionMode", {
+          ...(threadId ? { threadId } : {}),
+          permissionMode,
+        })
+        .catch(() => {});
+      return;
     }
-  }, [threadId, providerId, permissionMode, rpc]);
+
+    if (hydratingKeysRef.current.has(composerKey)) return;
+    hydratingKeysRef.current.add(composerKey);
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const saved = await rpc.call(
+          "session.getPermissionState",
+          threadId ? { threadId } : {},
+        );
+        if (cancelled) return;
+
+        const latestMode = composer.selection?.permissionMode;
+        const currentMode: PermMode = isPermMode(latestMode) ? latestMode : permissionMode;
+        const desiredMode: PermMode | null =
+          scope.kind === "thread"
+            ? saved.threadMode
+            : stickyEnabled
+              ? saved.preferredMode
+              : null;
+
+        if (desiredMode && desiredMode !== currentMode) {
+          applyingModeRef.current.set(composerKey, desiredMode);
+          try {
+            const settled = await composer.setSelection({ permissionMode: desiredMode });
+            const resolved = isPermMode(settled.permissionMode) ? settled.permissionMode : desiredMode;
+            applyingModeRef.current.delete(composerKey);
+            hydratedModeRef.current.set(composerKey, resolved);
+          } catch {
+            applyingModeRef.current.delete(composerKey);
+            hydratedModeRef.current.set(composerKey, currentMode);
+          }
+          return;
+        }
+
+        hydratedModeRef.current.set(composerKey, currentMode);
+        // Если тред изначально запущен в Full access, сразу фиксируем это на сервере и хосте.
+        if (threadId && !saved.threadMode && currentMode === "full") {
+          void rpc
+            .call("session.setLivePermissionMode", { threadId, permissionMode: "full" })
+            .catch(() => {});
+        }
+      } catch {
+        if (!cancelled) {
+          hydratedModeRef.current.set(composerKey, permissionMode);
+        }
+      } finally {
+        hydratingKeysRef.current.delete(composerKey);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      hydratingKeysRef.current.delete(composerKey);
+    };
+  }, [composer, composerKey, permissionMode, providerId, rpc, scope.kind, stickyEnabled, threadId]);
 
   return null;
 }
@@ -449,5 +510,23 @@ export default definePluginApp((app) => {
     id: "live-permission-sync",
     scopes: ["thread", "new-thread"],
     banners: [{ id: "sync", component: LivePermissionSyncBanner }],
+  });
+  app.slots.experimental_tab({
+    id: "swarm",
+    title: "Рой",
+    icon: "Users",
+    tooltip: "Доска роя Antigravity (/swarm)",
+    layout: "flush",
+    context: { kind: "thread" },
+    availability: "fixed",
+    useVisible: useSwarmTabVisible,
+    component: SwarmBoardTab,
+  });
+  app.slots.experimental_threadContextSegment({
+    id: "swarm",
+    title: "Рой Antigravity",
+    group: "2_swarm",
+    useVisible: useSwarmContextSegmentVisible,
+    summary: SwarmContextSummary,
   });
 });

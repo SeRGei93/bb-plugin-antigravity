@@ -7,6 +7,8 @@ import {
   antigravityBridgeSettingsSchema,
   antigravityHostContract,
   antigravitySessionModeValues,
+  antigravitySwarmRpcContract,
+  emptySwarmBoardSnapshot,
   type AntigravityBridgeSettings,
 } from "./src/contract.js";
 import {
@@ -21,112 +23,147 @@ import { AntigravityRelayHub } from "./src/pool/relay.js";
 import { AntigravityAccountPool, POOL_MIGRATIONS } from "./src/pool/store.js";
 import { registerAntigravityPoolUsageSource } from "./src/pool/usage-rpc.js";
 
+const MAX_THREAD_IDENTITY_CACHE = 256;
+
+interface CachedThreadTarget {
+  providerThreadId: string;
+  hostId: string;
+}
+
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     serverRelayEnabled: {
       type: "boolean",
-      label: "Route requests through BB Server (Server Relay)",
+      label: "Маршрутизировать запросы через BB-сервер (Server Relay)",
       description:
-        "Send all Antigravity API traffic (`CLOUD_CODE_URL`) from enrolled machines through this BB server so client machines do not need a local VPN.",
+        "Туннелирует весь трафик Antigravity API (`CLOUD_CODE_URL`) с подключённых машин через этот BB-сервер без локального VPN на ноутбуках.",
       default: true,
     },
     poolRoutingEnabled: {
       type: "boolean",
-      label: "Enable Account Pooler rotation",
+      label: "Включить ротацию пула аккаунтов (Account Pooler)",
       description:
-        "When accounts are added via `bb antigravity account add`, inject pooled OAuth credentials on the server and automatically fail over across accounts on 429 or exhausted 5h/weekly quotas.",
+        "Подставляет OAuth-аккаунты пула на сервере, держит пин активной сессии для prompt-кэша и автоматически делает failover при 429 или исчерпании квот 5h/Weekly.",
       default: true,
     },
     switchThresholdPercent: {
       type: "number",
-      label: "Account switch threshold (%)",
+      label: "Порог переключения аккаунта (%)",
       description:
-        "Prefer routing new conversations to the next account once Gemini or Claude 5h/weekly usage reaches this percentage.",
+        "Переводить новые сессии на следующий аккаунт пула при достижении этого процента расхода 5h или недельной квоты.",
       default: 90,
       experimental_schema: z.number().int().min(10).max(100),
     },
     upstreamBaseUrl: {
       type: "string",
-      label: "Cloud Code PA upstream URL",
-      description: "Upstream Google Antigravity endpoint used by the BB server relay.",
+      label: "Upstream URL Cloud Code PA",
+      description: "Целевой адрес Google Antigravity для серверного релея.",
       default: AGY_DEFAULT_UPSTREAM_URL,
       experimental_schema: z.string().url(),
     },
     agyExecutable: {
       type: "string",
-      label: "Path to agy executable",
+      label: "Путь к исполняемому файлу agy",
       description:
-        "Optional explicit path to the `agy` binary. Leave empty to resolve `agy` on PATH or `~/.local/bin/agy`.",
+        "Явный путь к бинарю `agy`. Оставьте пустым для автоматического поиска в `PATH` и `~/.local/bin/agy`.",
       default: "",
       experimental_schema: z.string().max(1024),
     },
     useProxy: {
       type: "boolean",
-      label: "Background-task & subagent hold proxy",
+      label: "Встроенный прокси фоновых задач, форка и системных инструкций",
       description:
-        "Keep BB turns open while Antigravity background commands or subagents are still working, auto-retry mid-turn 401 OAuth expirations, and inline local image attachments.",
+        "Удерживает ход открытым на фоновых задачах и субагентах, добавляет форк треда (`session/fork`), переносит `<system_instructions>` в `systemPrompt.append`, повторяет `401` и подчитывает локальные картинки.",
       default: true,
     },
     defaultSessionMode: {
       type: "select",
-      label: "Default ACP session mode",
+      label: "Режим сессии ACP по умолчанию",
       description:
-        "Switch new and resumed Antigravity sessions into this mode (`auto` prevents subagent permission timeouts while routing dangerous commands to BB via PreToolUse).",
+        "Переключает сессии Antigravity в выбранный режим (`auto` предотвращает таймауты субагентов и выносит опасные команды на подтверждение в BB).",
       options: [...antigravitySessionModeValues],
       experimental_optionLabels: {
-        auto: "Auto (recommended)",
-        "accept-edits": "Accept edits",
-        default: "Default (ask before edits & commands)",
-        plan: "Plan",
-        off: "Do not override",
+        auto: "Auto (рекомендуется)",
+        "accept-edits": "Accept edits (правки в воркспейсе)",
+        default: "Default (спрашивать всё)",
+        plan: "Plan (планирование)",
+        off: "Не переопределять",
       },
       default: "auto",
     },
+    stickyPermissionMode: {
+      type: "boolean",
+      label: "Сохранять выбранный режим прав (Full access / Auto) между вкладками и тредами",
+      description:
+        "Не даёт селектору прав сбрасывать Full access при переключении вкладок тредов, отправке карточек GenUI и открытии новых тредов.",
+      default: true,
+    },
+    autoOpenSwarmBoard: {
+      type: "boolean",
+      label: "Автоматически открывать вкладку «Рой» при старте /swarm",
+      description:
+        "Открывает боковую панель роя один раз при запуске `/swarm` в треде (не открывает повторно после закрытия вручную).",
+      default: true,
+    },
+    commandDescriptionsEnabled: {
+      type: "boolean",
+      label: "Показывать краткие описания команд (toolSummary)",
+      description:
+        "Отображать понятное описание действия заголовком карточки `run_command`, а саму shell-команду — подзаголовком ниже.",
+      default: true,
+    },
+    cliSandbox: {
+      type: "boolean",
+      label: "Принудительно включать песочницу CLI (--sandbox)",
+      description:
+        "Передавать флаг `--sandbox` при запуске `agy acp` в новых тредах вместо наследования настройки CLI по умолчанию.",
+      default: false,
+    },
     idleHoldSec: {
       type: "number",
-      label: "Background idle timeout (seconds)",
-      description: "Release a held turn if no background or transcript progress occurs for this long.",
+      label: "Таймаут простоя фоновых задач (сек)",
+      description: "Отпускать удерживаемый ход, если в фоновых задачах и транскрипте нет прогресса дольше этого времени.",
       default: 900,
       experimental_schema: z.number().int().min(10).max(86_400),
     },
     maxHoldSec: {
       type: "number",
-      label: "Maximum held turn duration (seconds)",
-      description: "Upper ceiling for holding one turn open while background work runs.",
+      label: "Максимальное удержание одного хода (сек)",
+      description: "Верхний предел удержания открытого хода при работе фоновых задач.",
       default: 14_400,
       experimental_schema: z.number().int().min(60).max(86_400),
     },
     authRetries: {
       type: "number",
-      label: "Mid-turn 401 OAuth retries",
-      description: "Automatic continuation retries when the hourly Google OAuth token expires mid-turn.",
+      label: "Авто-повторы при истечении часового OAuth-токена (401)",
+      description: "Количество автоматических продолжений хода при ошибке 401 посреди генерации.",
       default: 2,
       experimental_schema: z.number().int().min(0).max(10),
     },
     autoInstallSubagentHook: {
       type: "boolean",
-      label: "Auto-install subagent dangerous-command hook",
+      label: "Автоустановка хука опасных команд субагентов",
       description:
-        "Ensure `~/.gemini/config/hooks.json` routes irreversible subagent commands (`rm -rf`, `git push`, `BypassSandbox`, etc.) to BB approval buttons.",
+        "Поддерживать в `~/.gemini/config/hooks.json` перехват необратимых команд субагентов (`rm -rf`, `git push`, `BypassSandbox`) с кнопками подтверждения в BB.",
       default: true,
     },
     autoInstallClaudeHooksBridge: {
       type: "boolean",
-      label: "Auto-install `.claude/settings.json` project hooks bridge",
+      label: "Автоустановка моста проектных хуков `.claude/settings.json`",
       description:
-        "Ensure `~/.gemini/config/hooks.json` runs project-level `.claude/settings.json` `PreToolUse` guards for Antigravity tool calls.",
+        "Поддерживать в `~/.gemini/config/hooks.json` запуск проектных `PreToolUse`-гардов из `.claude/settings.json`.",
       default: true,
     },
     poolCredentialsJson: {
       type: "string",
-      label: "Internal pooled OAuth credentials (managed by `bb antigravity account`)",
-      description: "Managed automatically in encrypted/0600 server secret storage. Do not edit manually.",
+      label: "Внутреннее хранилище OAuth-токенов пула (управляется автоматически)",
+      description: "Хранится в защищённом `0600` хранилище секретов сервера. Не редактируйте вручную.",
       secret: true,
     },
     hostTokensJson: {
       type: "string",
-      label: "Internal per-machine relay tokens (managed automatically)",
-      description: "Managed automatically in 0600 server secret storage.",
+      label: "Внутренние токены машин Server Relay (управляются автоматически)",
+      description: "Хранится в защищённом `0600` хранилище секретов сервера.",
       secret: true,
     },
   });
@@ -181,17 +218,17 @@ export default async function plugin(bb: BbPluginApi) {
       {
         name: "BB_AGY_RELAY_URL",
         value: { serverPath: `/api/v1/plugins/${bb.pluginId}/http/relay` },
-        reason: "Route Antigravity Cloud Code PA traffic through the BB server relay and account pool",
+        reason: "Маршрутизация трафика Antigravity Cloud Code PA через BB-сервер и пул аккаунтов",
       },
       {
         name: "BB_AGY_USAGE_URL",
         value: { serverPath: `/api/v1/plugins/${bb.pluginId}/http/usage` },
-        reason: "Read aggregated Antigravity pool quota windows from the BB server",
+        reason: "Чтение агрегированных квот пула Antigravity с BB-сервера",
       },
       {
         name: "BB_AGY_HUB_TOKEN",
         value: hubToken,
-        reason: "Authenticate this machine with the Antigravity server relay hub",
+        reason: "Аутентификация машины на серверном релее Antigravity",
       },
     ];
   });
@@ -203,12 +240,132 @@ export default async function plugin(bb: BbPluginApi) {
     if (!pool.hasEnabledAccounts()) return null;
     return {
       label: "Antigravity Pool",
-      statusMessage: "Routed through BB server Antigravity account pool",
+      statusMessage: "Маршрутизация через серверный пул аккаунтов Antigravity",
     };
   });
 
   const host = bb.hosts.experimental_client({
     contract: antigravityHostContract,
+  });
+
+  // Кэш привязки threadId -> { providerThreadId, hostId } для живой доски роя (/swarm)
+  const threadIdentityCache = new Map<string, CachedThreadTarget>();
+  let threadEventsRevision = 0;
+
+  const invalidateThreadTarget = (threadId: string) => {
+    threadEventsRevision += 1;
+    threadIdentityCache.delete(threadId);
+  };
+
+  const rememberThreadTarget = (threadId: string, target: CachedThreadTarget) => {
+    if (threadIdentityCache.size >= MAX_THREAD_IDENTITY_CACHE) {
+      const oldest = threadIdentityCache.keys().next().value;
+      if (oldest) threadIdentityCache.delete(oldest);
+    }
+    threadIdentityCache.set(threadId, target);
+  };
+
+  const resolveThreadTarget = async (
+    threadId: string,
+    signal: AbortSignal,
+  ): Promise<CachedThreadTarget | null> => {
+    const cached = threadIdentityCache.get(threadId);
+    if (cached) return cached;
+
+    const revision = threadEventsRevision;
+    let detail: Record<string, unknown>;
+    try {
+      detail = (await bb.sdk.threads.get({
+        threadId,
+        include: "environment",
+        signal,
+      })) as unknown as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+
+    const thread = (detail["thread"] ?? detail) as Record<string, unknown> | null;
+    if (!thread || thread["providerId"] !== ANTIGRAVITY_PROVIDER_ID) {
+      return null;
+    }
+
+    const envInline = detail["environment"] as Record<string, unknown> | undefined;
+    let hostId: string | null =
+      typeof envInline?.["hostId"] === "string" && envInline["hostId"].length > 0
+        ? envInline["hostId"]
+        : null;
+
+    if (!hostId && typeof thread["environmentId"] === "string" && thread["environmentId"].length > 0) {
+      try {
+        const envDetail = (await bb.sdk.environments.get({
+          environmentId: thread["environmentId"],
+          signal,
+        })) as unknown as Record<string, unknown>;
+        const envObj = (envDetail["environment"] ?? envDetail) as Record<string, unknown> | null;
+        if (typeof envObj?.["hostId"] === "string" && envObj["hostId"].length > 0) {
+          hostId = envObj["hostId"];
+        }
+      } catch {
+        return null;
+      }
+    }
+
+    if (!hostId) return null;
+
+    let providerThreadId: string | null = null;
+    try {
+      const identityEvents = await bb.sdk.threads.events.list({
+        threadId,
+        types: ["thread/identity"],
+        order: "desc",
+        limit: "1",
+        signal,
+      });
+      const first = identityEvents[0] as { data?: { providerThreadId?: unknown } } | undefined;
+      if (
+        typeof first?.data?.providerThreadId === "string" &&
+        first.data.providerThreadId.length > 0
+      ) {
+        providerThreadId = first.data.providerThreadId;
+      }
+    } catch {
+      return null;
+    }
+
+    if (!providerThreadId) return null;
+    const target = { providerThreadId, hostId };
+    if (revision === threadEventsRevision) rememberThreadTarget(threadId, target);
+    return target;
+  };
+
+  bb.rpc.register(antigravitySwarmRpcContract, {
+    async getSwarmBoard({ threadId }, context) {
+      const target = await resolveThreadTarget(threadId, context.experimental_signal);
+      if (!target) return emptySwarmBoardSnapshot(null);
+      try {
+        return await host.call(
+          "readSwarmBoard",
+          { providerThreadId: target.providerThreadId },
+          { hostId: target.hostId, signal: context.experimental_signal },
+        );
+      } catch (err) {
+        bb.log.debug(
+          `readSwarmBoard failed for ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return emptySwarmBoardSnapshot(target.providerThreadId);
+      }
+    },
+  });
+
+  bb.events.on("experimental_thread.events", ({ thread }) => {
+    if (thread.providerId === ANTIGRAVITY_PROVIDER_ID) {
+      invalidateThreadTarget(thread.id);
+      bb.rpc.experimental_invalidate([`swarm:${thread.id}`]);
+    }
+  });
+
+  bb.events.on("thread.deleted", ({ thread }) => {
+    invalidateThreadTarget(thread.id);
   });
 
   const providerReg = bb.providers.register({
@@ -218,45 +375,57 @@ export default async function plugin(bb: BbPluginApi) {
     family: "antigravity",
     strings: {
       signInHint:
-        "Add a pooled account with `bb antigravity account add` or run `agy acp --login` on the machine.",
+        "Добавьте аккаунт в пул (`bb antigravity account add`) или выполните `agy acp --login` на машине.",
       expiredHint:
-        "Your Antigravity session expired. Run `bb antigravity account refresh` or `agy acp --login`, then reload.",
-      installUrl: "https://antigravity.google/docs/getting-started",
-      planModeCopy: "Antigravity will plan before executing changes.",
+        "Сессия Antigravity истекла. Выполните `bb antigravity account refresh` или `agy acp --login`, затем перезагрузите тред.",
+      installUrl: "https://antigravity.google/docs/getting-started?tab=cli",
+      planModeCopy: "Antigravity составит план и согласует его перед внесением правок.",
     },
     experimental_nativeSkillRoots: {
-      user: [".agents/skills", ".claude/skills", ".gemini/skills"],
-      project: [".agents/skills", ".claude/skills", ".gemini/skills"],
+      user: [
+        ".gemini/antigravity-cli/skills",
+        ".gemini/skills",
+        ".gemini/config/skills",
+        ".agents/skills",
+        ".claude/skills",
+      ],
+      project: [
+        ".agents/skills",
+        ".agent/skills",
+        ".claude/skills",
+        ".gemini/skills",
+      ],
     },
     experimental_bridgeOptions: {
       acpDialect: ANTIGRAVITY_DIALECT_ID,
       acpLaunchSpec: {
         displayName: "Antigravity",
         command: "agy",
-        args: ["acp"],
+        args: ["acp", "--disable-telemetry"],
         env: {},
       },
     },
     maintenance: {
       health: true,
       usage: true,
-      installation: false,
+      installation: true,
     },
     capabilities: {
       supportsServiceTier: false,
-      supportsNativeUserQuestion: false,
-      fork: "none",
-      supportsManualCompaction: false,
+      supportsNativeUserQuestion: true,
+      fork: "tip",
+      supportsManualCompaction: true,
       supportsThreadArchive: false,
       supportsThreadRename: false,
       permissionModes: ["accept-edits", "auto", "full"],
-      reasoningLevels: ["low", "medium", "high", "xhigh"],
+      reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
     },
     reasoningLevels: [
       { id: "low", label: "Low" },
       { id: "medium", label: "Medium" },
       { id: "high", label: "High" },
       { id: "xhigh", label: "XHigh" },
+      { id: "max", label: "Max" },
     ],
     composerActions: ["plan"],
     completedTurnDisplay: "flat",
@@ -265,7 +434,13 @@ export default async function plugin(bb: BbPluginApi) {
       scope: "host",
     },
     env: {
-      passthrough: ["BB_ANTIGRAVITY_EXECUTABLE", "GEMINI_API_KEY"],
+      passthrough: [
+        "BB_ANTIGRAVITY_EXECUTABLE",
+        "GEMINI_API_KEY",
+        "BB_ANTIGRAVITY_GEMINI_DIR",
+        "BB_ANTIGRAVITY_APP_DATA_DIR",
+        "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+      ],
     },
     deriveProviderOptions(ctx) {
       const configuredMode = antigravityBridgeSettingsSchema.shape.defaultSessionMode
@@ -280,13 +455,20 @@ export default async function plugin(bb: BbPluginApi) {
         authRetries: currentSettings.authRetries,
         autoInstallSubagentHook: currentSettings.autoInstallSubagentHook,
         autoInstallClaudeHooksBridge: currentSettings.autoInstallClaudeHooksBridge,
+        commandDescriptionsEnabled: currentSettings.commandDescriptionsEnabled,
+        cliSandbox: currentSettings.cliSandbox,
       };
       return {
         acpDialect: ANTIGRAVITY_DIALECT_ID,
         acpLaunchSpec: {
           displayName: "Antigravity",
           command: currentSettings.agyExecutable.trim() || "agy",
-          args: ["acp"],
+          args: [
+            "acp",
+            "--disable-telemetry",
+            "--process-per-session",
+            ...(currentSettings.cliSandbox ? ["--sandbox"] : []),
+          ],
           env: {},
         },
         antigravitySettings: bridgeSettings,
@@ -295,6 +477,8 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.onDispose(() => {
+    threadEventsRevision += 1;
+    threadIdentityCache.clear();
     providerReg.dispose();
   });
 

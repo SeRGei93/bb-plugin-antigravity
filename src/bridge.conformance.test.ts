@@ -190,6 +190,8 @@ describe("Antigravity Provider Bridge & Conformance", () => {
       "--",
       "/usr/local/bin/agy",
       "acp",
+      "--disable-telemetry",
+      "--process-per-session",
     ]);
     expect(rewrittenStart.params.options.providerOptions.acpLaunchSpec.env["AGY_PROXY_MODE"]).toBe("auto");
 

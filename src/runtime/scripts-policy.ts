@@ -205,6 +205,14 @@ export const AGY_ACP_PROXY_MJS = `#!/usr/bin/env node
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import {
+  consumePendingInstructions,
+  createInstructionStore,
+  forkAgyConversation,
+  loadNodeSqlite,
+  pruneInstructionStore,
+  resolveAgyAppDataDir,
+} from './fork.mjs';
 import { startProxy } from './proxy.mjs';
 import { startLocalCloudCodeRelay } from './relay-bridge.mjs';
 
@@ -221,6 +229,18 @@ const earlyLog = (text) => {
   } catch {}
 };
 
+const appDataDir = env.AGY_APP_DATA_DIR || resolveAgyAppDataDir(args);
+const brainDir = env.AGY_BRAIN_DIR ?? join(appDataDir, 'brain');
+const stateDir = env.AGY_PROXY_STATE_DIR || join(homedir(), '.cache/agy-acp-proxy/instructions');
+const bbThreadId = env.AGY_PROXY_BB_THREAD_ID || env.BB_ACP_DYNAMIC_TOOL_THREAD_ID || env.BB_THREAD_ID || '';
+const pendingInstructions = consumePendingInstructions(stateDir, bbThreadId);
+setImmediate(() => pruneInstructionStore(stateDir, appDataDir));
+
+const Database = await loadNodeSqlite();
+const forkFn = Database
+  ? (sourceId) => forkAgyConversation(appDataDir, sourceId, Database, undefined, earlyLog)
+  : null;
+
 let activeSessionKey = null;
 const localRelay = await startLocalCloudCodeRelay({
   relayUrl: env.BB_AGY_RELAY_URL,
@@ -235,14 +255,14 @@ const localRelay = await startLocalCloudCodeRelay({
 startProxy({
   command,
   args,
-  brainDir: env.AGY_BRAIN_DIR ?? join(homedir(), '.gemini/antigravity-cli/brain'),
+  brainDir,
   logFile,
   pollMs: ms('AGY_PROXY_POLL_SEC', 2000),
   settleMs: ms('AGY_PROXY_SETTLE_SEC', 1000),
   quietMs: ms('AGY_PROXY_QUIET_SEC', 5000),
   sockDir: env.AGY_PROXY_SOCK_DIR ?? join(homedir(), '.cache/agy-acp-proxy/sock'),
   liveModesDir: env.AGY_PROXY_LIVE_MODES_DIR ?? join(homedir(), '.cache/agy-acp-proxy/live-modes'),
-  bbThreadId: env.AGY_PROXY_BB_THREAD_ID || env.BB_ACP_DYNAMIC_TOOL_THREAD_ID || env.BB_THREAD_ID || '',
+  bbThreadId,
   initialPermissionMode: env.AGY_PROXY_INIT_PERM_MODE || 'auto',
   defaultMode: env.AGY_PROXY_MODE ?? 'auto',
   idleHoldMs: ms('AGY_PROXY_IDLE_SEC', 15 * 60_000),
@@ -250,6 +270,10 @@ startProxy({
   maxHoldMs: ms('AGY_PROXY_MAX_HOLD_SEC', 4 * 60 * 60_000),
   maxAuthRetries: env.AGY_PROXY_AUTH_RETRIES !== undefined ? Number(env.AGY_PROXY_AUTH_RETRIES) : 2,
   authRetryMs: ms('AGY_PROXY_AUTH_RETRY_SEC', 2000),
+  instructionStore: createInstructionStore(stateDir, appDataDir, earlyLog),
+  initialLaunchInstructions: pendingInstructions,
+  forkConversation: forkFn,
+  stableHostFile: env.AGY_PROXY_STABLE_HOST_FILE || '',
   extraEnv: localRelay ? { CLOUD_CODE_URL: localRelay.url } : {},
   onSessionActive: (sid) => { activeSessionKey = sid; },
   onExit: () => localRelay?.close(),

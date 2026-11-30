@@ -27,6 +27,17 @@ function writeSteps(sid, steps) {
 
 createInterface({ input: process.stdin }).on('line', (line) => {
   const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { resume: {} } },
+      },
+    });
+    return;
+  }
   if (msg.method === 'session/new') {
     send({
       jsonrpc: '2.0',
@@ -40,10 +51,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     return;
   }
   if (msg.method === 'session/resume') {
+    globalThis.__lastResumeMeta = msg.params?._meta ?? null;
     send({
       jsonrpc: '2.0',
       id: msg.id,
       result: {
+        sessionId: msg.params?.sessionId,
         configOptions: [
           {
             id: 'mode',
@@ -71,7 +84,50 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       return;
     }
     if (scenario === 'echo-prompt') {
-      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(msg.params.prompt) } } } });
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: JSON.stringify(
+                process.env.ECHO_WITH_META === '1'
+                  ? { prompt: msg.params.prompt, meta: globalThis.__lastResumeMeta ?? null }
+                  : msg.params.prompt,
+              ),
+            },
+          },
+        },
+      });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (scenario === 'busy-and-question') {
+      send({
+        jsonrpc: '2.0',
+        id: 'elic-1',
+        method: 'elicitation/create',
+        params: { mode: 'form', message: 'The agent has a question.', schema: { type: 'object' } },
+      });
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32000, message: 'executor has not processed the previous input yet' },
+      });
+      return;
+    }
+    if (scenario === 'fake-compact') {
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Я не умею сжимать' } },
+        },
+      });
       send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
       return;
     }
@@ -637,5 +693,74 @@ describe("Встроенный agy-acp-proxy и хук субагентов", ()
     await c.until((m) => m["id"] === 3 && Boolean(m["result"]));
     expect(Date.now() - startedAt).toBeLessThan(3000);
     c.close();
+  });
+
+  it("переносит <system_instructions> в systemPrompt.append, рекламирует session/fork, очищает ask_question и маппит session_busy / ошибку /compact", async () => {
+    const stateDir = makeTmp();
+    const c = startTestClient("echo-prompt", {
+      ECHO_WITH_META: "1",
+      AGY_PROXY_STATE_DIR: stateDir,
+    });
+
+    // 1. initialize добавляет sessionCapabilities.fork
+    c.send({ id: 1, method: "initialize", params: {} });
+    const initResp = (await c.until((m) => m["id"] === 1)) as {
+      result: { agentCapabilities: { sessionCapabilities: { fork?: Record<string, unknown> } } };
+    };
+    expect(initResp.result.agentCapabilities.sessionCapabilities.fork).toEqual({});
+
+    // 2. <system_instructions> вынимается из первого промпта и уходит через внутренний session/resume
+    c.send({ id: 2, method: "session/new", params: { cwd: "/tmp", mcpServers: [] } });
+    await c.until((m) => m["id"] === 2);
+
+    c.send({
+      id: 3,
+      method: "session/prompt",
+      params: {
+        sessionId: "s1",
+        prompt: [
+          { type: "text", text: "<system_instructions>\nСкиллы и правила BB\n</system_instructions>" },
+          { type: "text", text: "Привет!" },
+        ],
+      },
+    });
+    await c.until((m) => m["id"] === 3 && Boolean(m["result"]));
+    const echoed = JSON.parse(c.texts()[0]!) as {
+      prompt: Array<{ text: string }>;
+      meta: { antigravity: { systemPrompt: { append: string } } };
+    };
+    expect(echoed.prompt).toEqual([{ type: "text", text: "Привет!" }]);
+    expect(echoed.meta.antigravity.systemPrompt.append).toBe("Скиллы и правила BB");
+    c.close();
+
+    // 3. Очистка преамбулы elicitation/create и маппинг executor busy -> -32003 session_busy
+    const cBusy = startTestClient("busy-and-question");
+    cBusy.send({ id: 10, method: "session/prompt", params: { sessionId: "s1", prompt: [{ type: "text", text: "ask" }] } });
+    const elic = (await cBusy.until((m) => m["method"] === "elicitation/create")) as {
+      params: Record<string, unknown>;
+    };
+    expect(elic.params["message"]).toBeUndefined();
+    const busyErr = (await cBusy.until((m) => m["id"] === 10)) as {
+      error: { code: number; data: { reason: string } };
+    };
+    expect(busyErr.error.code).toBe(-32003);
+    expect(busyErr.error.data.reason).toBe("session_busy");
+    cBusy.close();
+
+    // 4. Несработавший /compact помечается failed compaction_update
+    const cCompact = startTestClient("fake-compact");
+    cCompact.send({
+      id: 20,
+      method: "session/prompt",
+      params: { sessionId: "s1", prompt: [{ type: "text", text: "/compact" }] },
+    });
+    await cCompact.until((m) => m["id"] === 20);
+    const compactFail = cCompact.seen.find((m) => {
+      const p = m["params"] as { update?: { sessionUpdate?: string } } | undefined;
+      return p?.update?.sessionUpdate === "compaction_update";
+    }) as { params: { update: { status: string; error: string } } } | undefined;
+    expect(compactFail?.params.update.status).toBe("failed");
+    expect(compactFail?.params.update.error).toContain("не выполнил сжатие контекста");
+    cCompact.close();
   });
 });

@@ -104,9 +104,18 @@ export const antigravityAdminRpcContract = defineRpcContract({
       accounts: z.array(pooledAccountSchema),
     }),
   },
+  "session.getPermissionState": {
+    input: z.object({
+      threadId: z.string().min(1).optional(),
+    }),
+    output: z.object({
+      threadMode: z.enum(["accept-edits", "auto", "full"]).nullable(),
+      preferredMode: z.enum(["accept-edits", "auto", "full"]).nullable(),
+    }),
+  },
   "session.setLivePermissionMode": {
     input: z.object({
-      threadId: z.string().min(1),
+      threadId: z.string().min(1).optional(),
       permissionMode: z.enum(["accept-edits", "auto", "full"]),
     }),
     output: z.object({

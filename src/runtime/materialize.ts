@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ACTIVITY_MJS, DANGER_MJS, PERMISSION_MJS } from "./scripts-core.js";
+import { FORK_MJS } from "./scripts-fork.js";
 import { AGY_CLAUDE_HOOKS_BRIDGE_MJS, AGY_PERMISSION_HOOK_MJS } from "./scripts-hooks.js";
 import { PROMPT_IMAGES_MJS } from "./scripts-images.js";
 import { AGY_ACP_PROXY_MJS, POLICY_MJS } from "./scripts-policy.js";
@@ -19,6 +20,7 @@ const FILES: ReadonlyArray<{ name: string; content: string; executable?: boolean
   { name: "danger.mjs", content: DANGER_MJS },
   { name: "permission.mjs", content: PERMISSION_MJS },
   { name: "activity.mjs", content: ACTIVITY_MJS },
+  { name: "fork.mjs", content: FORK_MJS },
   { name: "prompt-images.mjs", content: PROMPT_IMAGES_MJS },
   { name: "policy.mjs", content: POLICY_MJS },
   { name: "relay-bridge.mjs", content: RELAY_BRIDGE_MJS },

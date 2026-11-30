@@ -6,6 +6,11 @@ import { createInterface } from 'node:readline';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { busyReasons, rootOf, stepCount } from './activity.mjs';
+import {
+  extractSystemInstructions,
+  repointBridgeMcpServers,
+  withSystemPrompt,
+} from './fork.mjs';
 import { listen } from './permission.mjs';
 import {
   decidePermissionRequest,
@@ -17,6 +22,8 @@ import { normalizePrompt } from './prompt-images.mjs';
 
 const AUTH_401_RE = /^\\s*⚠\\s*UNAUTHENTICATED\\s*\\(code\\s+401\\):/;
 const AGENT_ERROR_RE = /^\\s*⚠\\s*[A-Z_]+\\s*\\(code\\s+\\d+\\):/;
+const EXECUTOR_BUSY_RE = /executor has not processed the previous input yet/i;
+const ACP_SESSION_BUSY_CODE = -32003;
 const CONTINUE_PROMPT = [
   {
     type: 'text',
@@ -24,12 +31,49 @@ const CONTINUE_PROMPT = [
   },
 ];
 
+function isCompactPrompt(prompt) {
+  return (
+    Array.isArray(prompt) &&
+    prompt.length === 1 &&
+    prompt[0]?.type === 'text' &&
+    String(prompt[0].text ?? '').trim() === '/compact'
+  );
+}
+
+function isExecutorBusyError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (typeof err.message === 'string' && EXECUTOR_BUSY_RE.test(err.message)) return true;
+  if (typeof err.data === 'string' && EXECUTOR_BUSY_RE.test(err.data)) return true;
+  if (err.data && typeof err.data === 'object') {
+    try {
+      return EXECUTOR_BUSY_RE.test(JSON.stringify(err.data));
+    } catch {}
+  }
+  return false;
+}
+
+function advertiseFork(msg) {
+  const result = msg.result ?? {};
+  const capabilities = result.agentCapabilities ?? {};
+  if (capabilities.sessionCapabilities?.fork !== undefined) return msg;
+  const sessionCapabilities = { ...(capabilities.sessionCapabilities ?? {}), fork: {} };
+  return {
+    ...msg,
+    result: {
+      ...result,
+      agentCapabilities: { ...capabilities, sessionCapabilities },
+    },
+  };
+}
+
 export function startProxy(opts) {
   const {
     command, args, brainDir, logFile, pollMs = 2000, quietMs = 5000,
     idleHoldMs = 15 * 60_000, stepIdleHoldMs = 60_000, maxHoldMs = 4 * 60 * 60_000, settleMs = 1000,
     defaultMode = 'auto', initialPermissionMode = 'auto', liveModesDir = '', bbThreadId = '',
     maxAuthRetries = 2, authRetryMs = 2000, sockDir, extraEnv = {},
+    instructionStore = null, initialLaunchInstructions = undefined, forkConversation = null,
+    stableHostFile = '',
     onSessionActive, onExit, input = process.stdin, output = process.stdout,
   } = opts;
   const since = Math.floor(Date.now() / 1000) * 1000;
@@ -45,18 +89,28 @@ export function startProxy(opts) {
 
   const childEnv = { ...process.env, ...extraEnv };
   delete childEnv.BB_AGY_HUB_TOKEN;
+  delete childEnv.ELECTRON_RUN_AS_NODE;
   const agent = spawn(command, args, { env: childEnv, stdio: ['pipe', 'pipe', 'inherit'] });
   const toClient = (msg) => output.write(JSON.stringify(msg) + '\\n');
   const toAgent = (msg) => agent.stdin.write(JSON.stringify(msg) + '\\n');
 
+  let pendingLaunchInstructions = initialLaunchInstructions;
+  let nativeForkSupported = false;
+  const initializeRequests = new Set();
   const promptSession = new Map();
   const turns = new Map();
+  const compactions = new Map();
   const sessionOpen = new Map();
   const sessionCwds = new Map();
+  const sessionMcpServers = new Map();
   const sessionMcpTools = new Map();
   const sessionAvailableModes = new Map();
   const sessionAppliedMode = new Map();
+  const cancelledSessions = new Set();
   const ownIds = new Set();
+  const internalCallbacks = new Map();
+  const clientQueue = [];
+  let internalBlocked = 0;
   let ownSeq = 0;
   const sessions = new Set();
   const asks = new Map();
@@ -69,12 +123,36 @@ export function startProxy(opts) {
   const metaOf = (sid) => toolMeta.get(sid) ?? toolMeta.set(sid, new Map()).get(sid);
   const currentPermissionMode = () => readLivePermissionMode(liveModesDir, bbThreadId, initialPermissionMode);
 
+  function takeLaunchInstructions() {
+    const val = pendingLaunchInstructions;
+    pendingLaunchInstructions = undefined;
+    return val;
+  }
+
+  function sendInternalRequest(method, params, onReply) {
+    const id = \`agy-acp-proxy-int-\${++ownSeq}\`;
+    internalBlocked += 1;
+    internalCallbacks.set(id, (resp) => {
+      try {
+        onReply(resp);
+      } finally {
+        internalBlocked -= 1;
+        drainClientQueue();
+      }
+    });
+    toAgent({ jsonrpc: '2.0', id, method, params });
+  }
+
+  function drainClientQueue() {
+    while (internalBlocked === 0 && clientQueue.length > 0) {
+      handleClientLine(clientQueue.shift());
+    }
+  }
+
   function desiredAgyModeForPermission() {
     if (!defaultMode) return '';
     if (defaultMode === 'plan') return 'plan';
     const perm = currentPermissionMode();
-    // В режиме Full access agy запущен с --dangerously-skip-permissions (или всё авто-одобряет прокси):
-    // отправка session/set_mode('auto') сбила бы турбо-режим и вернула песочницу Seatbelt.
     if (perm === 'full') return '';
     if (perm === 'accept-edits') return 'accept-edits';
     return defaultMode;
@@ -141,11 +219,32 @@ export function startProxy(opts) {
     }, authRetryMs);
   }
 
+  function hasActiveCompaction(sid) {
+    for (const c of compactions.values()) {
+      if (c.sessionId === sid) return true;
+    }
+    return false;
+  }
+
+  function recordCompactionActivity(sid, u) {
+    if (!compactions.size) return;
+    const kind = u.sessionUpdate;
+    if (kind !== 'agent_message_chunk' && kind !== 'agent_thought_chunk' && kind !== 'tool_call') return;
+    for (const c of compactions.values()) {
+      if (c.sessionId !== sid) continue;
+      c.modelActed = true;
+      if (kind === 'agent_message_chunk' && u.content?.type === 'text') {
+        c.text += String(u.content.text ?? '');
+      }
+    }
+  }
+
   function trackUpdate(msg) {
     const params = msg.params;
     const sid = params?.sessionId;
     const u = params?.update;
     if (!sid || !u) return true;
+    recordCompactionActivity(sid, u);
     const holdState = holds.get(sid);
     if (holdState) holdState.lastActivity = Date.now();
     const turn = turns.get(sid);
@@ -289,21 +388,17 @@ export function startProxy(opts) {
     };
   }
 
-  function applyDefaultMode(msg) {
-    const opened = sessionOpen.get(msg.id);
-    sessionOpen.delete(msg.id);
-    const sid = msg.result?.sessionId ?? opened?.sid;
-    if (sid && !msg.error) {
-      if (opened?.cwd) sessionCwds.set(sid, opened.cwd);
-      if (opened?.mcpTools?.length) sessionMcpTools.set(sid, opened.mcpTools);
-      sessions.add(sid);
-      onSessionActive?.(sid);
-    }
-    if (!sid || msg.error) return msg;
+  function registerOpenedSession(sid, opened, resultObj) {
+    if (!sid) return;
+    if (opened?.cwd !== undefined) sessionCwds.set(sid, opened.cwd);
+    if (opened?.mcpServers !== undefined) sessionMcpServers.set(sid, opened.mcpServers);
+    if (opened?.mcpTools?.length) sessionMcpTools.set(sid, opened.mcpTools);
+    sessions.add(sid);
+    onSessionActive?.(sid);
 
-    const modes = msg.result?.modes;
-    const modeOpt = Array.isArray(msg.result?.configOptions)
-      ? msg.result.configOptions.find((opt) => opt?.id === 'mode' || opt?.category === 'mode')
+    const modes = resultObj?.modes;
+    const modeOpt = Array.isArray(resultObj?.configOptions)
+      ? resultObj.configOptions.find((opt) => opt?.id === 'mode' || opt?.category === 'mode')
       : undefined;
     const availFromModes = Array.isArray(modes?.availableModes)
       ? modes.availableModes.map((m) => m?.id).filter(Boolean)
@@ -318,9 +413,8 @@ export function startProxy(opts) {
 
     const targetMode = desiredAgyModeForPermission();
     if (!targetMode || (availIds && !availIds.includes(targetMode))) {
-      return sanitizeSessionResult(msg);
+      return;
     }
-
     const currentMode = modes?.currentModeId ?? modeOpt?.currentValue;
     sessionAppliedMode.set(sid, targetMode);
     if (currentMode !== targetMode) {
@@ -329,26 +423,93 @@ export function startProxy(opts) {
       toAgent({ jsonrpc: '2.0', id, method: 'session/set_mode', params: { sessionId: sid, modeId: targetMode } });
       log(\`сессия \${sid}: режим \${currentMode ?? '?'} → \${targetMode}\`);
     }
+  }
 
+  function applyDefaultMode(msg) {
+    const opened = sessionOpen.get(msg.id);
+    sessionOpen.delete(msg.id);
+    const sid = msg.result?.sessionId ?? opened?.sid;
+    if (!sid || msg.error) return msg;
+    registerOpenedSession(sid, opened, msg.result);
     return sanitizeSessionResult(msg);
   }
 
+  function rewriteBusyPromptError(msg) {
+    if (!msg?.error || !isExecutorBusyError(msg.error)) return msg;
+    const existingData = msg.error.data && typeof msg.error.data === 'object' && !Array.isArray(msg.error.data)
+      ? msg.error.data
+      : {};
+    const details = typeof msg.error.data === 'string'
+      ? msg.error.data
+      : (existingData.details ?? msg.error.message);
+    return {
+      ...msg,
+      error: {
+        ...msg.error,
+        code: ACP_SESSION_BUSY_CODE,
+        data: {
+          ...existingData,
+          ...(typeof details === 'string' ? { details } : {}),
+          reason: 'session_busy',
+        },
+      },
+    };
+  }
+
   function onAgentResponse(msg) {
+    if (internalCallbacks.has(msg.id)) {
+      const cb = internalCallbacks.get(msg.id);
+      internalCallbacks.delete(msg.id);
+      cb(msg);
+      return;
+    }
     if (ownIds.delete(msg.id)) {
       if (msg.error) log(\`ошибка set_mode: \${JSON.stringify(msg.error)}\`);
       return;
     }
+    if (initializeRequests.delete(msg.id) && msg.result) {
+      if (msg.result?.agentCapabilities?.sessionCapabilities?.fork !== undefined) {
+        nativeForkSupported = true;
+        return toClient(msg);
+      }
+      return toClient(forkConversation ? advertiseFork(msg) : msg);
+    }
     if (sessionOpen.has(msg.id)) return toClient(applyDefaultMode(msg));
+
+    const compaction = compactions.get(msg.id);
+    if (compaction) {
+      compactions.delete(msg.id);
+      if (compaction.modelActed && msg.result?.stopReason === 'end_turn') {
+        const reply = compaction.text.trim();
+        const reason = reply
+          ? \`Antigravity не выполнил сжатие контекста: \${reply.slice(0, 500)}\`
+          : 'Antigravity не выполнил сжатие контекста: команда /compact была передана модели как обычный текст.';
+        toClient({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: compaction.sessionId,
+            update: {
+              sessionUpdate: 'compaction_update',
+              compactionId: \`agy-acp-proxy-compact-\${++ownSeq}\`,
+              status: 'failed',
+              error: reason,
+            },
+          },
+        });
+      }
+    }
+
     const sid = promptSession.get(msg.id);
     if (!sid) return toClient(msg);
     promptSession.delete(msg.id);
     const turn = turns.get(sid);
-    if (!turn) return toClient(msg);
+    if (!turn) return toClient(rewriteBusyPromptError(msg));
     turn.activeReqId = null;
-    const clientMsg = { ...msg, id: turn.clientId };
+    const clientMsg = rewriteBusyPromptError({ ...msg, id: turn.clientId });
 
-    if (msg.result?.stopReason !== 'end_turn') {
-      if (turn.lastAuthChunk && msg.error) toClient(turn.lastAuthChunk);
+    if (clientMsg.result?.stopReason !== 'end_turn' || turn.isCompact) {
+      if (turn.lastAuthChunk && clientMsg.error) toClient(turn.lastAuthChunk);
       return finishTurn(sid, clientMsg);
     }
     if (turn.stashed401) return scheduleAuthRetry(sid, clientMsg);
@@ -372,6 +533,9 @@ export function startProxy(opts) {
 
   function maybeAutoApprovePermission(msg) {
     const sid = msg.params?.sessionId;
+    if (sid && (cancelledSessions.has(sid) || hasActiveCompaction(sid))) {
+      return false;
+    }
     const tcId = msg.params?.toolCall?.toolCallId;
     const storedTool = sid && tcId ? metaOf(sid).get(tcId) : undefined;
     const mode = currentPermissionMode();
@@ -406,12 +570,106 @@ export function startProxy(opts) {
     if (msg.method === 'session/request_permission' && msg.id !== undefined && maybeAutoApprovePermission(msg)) {
       return;
     }
+    if (
+      msg.method === 'elicitation/create' &&
+      msg.id !== undefined &&
+      msg.params?.mode === 'form' &&
+      msg.params?.message === 'The agent has a question.'
+    ) {
+      const { message: _preamble, ...restParams } = msg.params;
+      toClient({ ...msg, params: restParams });
+      return;
+    }
     if (msg.method === 'session/update' && !trackUpdate(msg)) return;
     if (msg.method === undefined && msg.id !== undefined) return onAgentResponse(msg);
     toClient(msg);
   });
 
-  createInterface({ input }).on('line', (line) => {
+  function startTurnAndSendPrompt(msg, sid, normalizedPrompt, isCompact) {
+    if (holds.has(sid)) release(sid, 'новый ход клиента');
+    else if (turns.has(sid)) clearTurnTimers(turns.get(sid));
+    turns.set(sid, {
+      clientId: msg.id,
+      activeReqId: msg.id,
+      origPrompt: normalizedPrompt,
+      isCompact,
+      stepsBefore: stepCount(brainDir, sid),
+      retries: 0,
+      stashed401: false,
+      lastAuthChunk: null,
+      fatalError: null,
+      retryTimer: null,
+      settleTimer: null,
+      pendingResponse: null,
+    });
+    promptSession.set(msg.id, sid);
+    if (isCompact && sid) {
+      compactions.set(msg.id, { sessionId: sid, text: '', modelActed: false });
+    }
+    if (sid) {
+      cancelledSessions.delete(sid);
+      sessions.add(sid);
+      onSessionActive?.(sid);
+    }
+    toAgent({ ...msg, params: { ...msg.params, prompt: normalizedPrompt } });
+  }
+
+  function handleForkSession(msg) {
+    const params = msg.params && typeof msg.params === 'object' ? msg.params : {};
+    const sourceId = params.sessionId;
+    if (typeof sourceId !== 'string' || !sourceId) {
+      toClient({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'session/fork требует sessionId' } });
+      return;
+    }
+    let forkedId;
+    try {
+      forkedId = forkConversation(sourceId);
+    } catch (err) {
+      toClient({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32603, message: \`Не удалось форкнуть сессию Antigravity: \${err?.message ?? err}\` },
+      });
+      return;
+    }
+    const fresh = takeLaunchInstructions();
+    const instructions = fresh ?? instructionStore?.get(sourceId);
+    if (instructions !== undefined) instructionStore?.set(forkedId, instructions);
+    const mcpServers = Array.isArray(params.mcpServers) ? params.mcpServers : [];
+    const mcpTools = extractBbBridgeToolNames(mcpServers);
+    const { sessionId: _src, _meta, ...restParams } = params;
+    const resumeParams = {
+      ...restParams,
+      sessionId: forkedId,
+      mcpServers,
+      ...(instructions !== undefined ? { _meta: withSystemPrompt(_meta, instructions) } : _meta !== undefined ? { _meta } : {}),
+    };
+    sendInternalRequest('session/resume', resumeParams, (resp) => {
+      if (resp.error) {
+        toClient({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: {
+            code: -32603,
+            message: \`Сессия скопирована, но не удалось открыть форк: \${resp.error.message ?? JSON.stringify(resp.error)}\`,
+          },
+        });
+        return;
+      }
+      registerOpenedSession(forkedId, { cwd: params.cwd, mcpServers, mcpTools }, resp.result);
+      const sanitized = sanitizeSessionResult({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          ...(resp.result && typeof resp.result === 'object' ? resp.result : {}),
+          sessionId: forkedId,
+        },
+      });
+      toClient(sanitized);
+    });
+  }
+
+  function handleClientLine(line) {
     let msg;
     try {
       msg = JSON.parse(line);
@@ -419,56 +677,123 @@ export function startProxy(opts) {
       agent.stdin.write(line + '\\n');
       return;
     }
+    if (stableHostFile) {
+      msg = repointBridgeMcpServers(msg, stableHostFile);
+    }
     const sid = msg.params?.sessionId;
+
+    if (msg.method === 'initialize' && msg.id !== undefined) {
+      if (forkConversation) initializeRequests.add(msg.id);
+      toAgent(msg);
+      return;
+    }
+
+    if (msg.method === 'session/close' && typeof sid === 'string') {
+      sessions.delete(sid);
+      sessionCwds.delete(sid);
+      sessionMcpServers.delete(sid);
+      sessionMcpTools.delete(sid);
+      cancelledSessions.delete(sid);
+      toAgent(msg);
+      return;
+    }
+
+    if (msg.method === 'session/fork' && msg.id !== undefined && forkConversation && !nativeForkSupported) {
+      handleForkSession(msg);
+      return;
+    }
+
     if (
       msg.method === 'session/new' ||
       msg.method === 'session/load' ||
       msg.method === 'session/resume' ||
       msg.method === 'session/fork'
     ) {
-      const mcpTools = extractBbBridgeToolNames(msg.params?.mcpServers);
+      const mcpServers = Array.isArray(msg.params?.mcpServers) ? msg.params.mcpServers : [];
+      const mcpTools = extractBbBridgeToolNames(mcpServers);
       const isExistingTarget = msg.method === 'session/load' || msg.method === 'session/resume';
       if (isExistingTarget && sid) {
         if (msg.params?.cwd) sessionCwds.set(sid, msg.params.cwd);
+        sessionMcpServers.set(sid, mcpServers);
         if (mcpTools.length) sessionMcpTools.set(sid, mcpTools);
+        const fresh = takeLaunchInstructions();
+        const stored = fresh ?? instructionStore?.get(sid);
+        if (stored !== undefined) {
+          if (fresh !== undefined) instructionStore?.set(sid, fresh);
+          msg = {
+            ...msg,
+            params: {
+              ...msg.params,
+              _meta: withSystemPrompt(msg.params?._meta, stored),
+            },
+          };
+        }
       }
       sessionOpen.set(msg.id, {
         sid: isExistingTarget ? sid : undefined,
         cwd: msg.params?.cwd,
+        mcpServers,
         mcpTools,
       });
+      toAgent(msg);
+      return;
     }
+
     if (msg.method === 'session/prompt') {
       syncLiveModeToAgent();
-      const normalizedPrompt = normalizePrompt(msg.params?.prompt, sessionCwds.get(sid), log);
-      msg = { ...msg, params: { ...msg.params, prompt: normalizedPrompt } };
-      if (holds.has(sid)) release(sid, 'новый ход клиента');
-      else if (turns.has(sid)) clearTurnTimers(turns.get(sid));
-      turns.set(sid, {
-        clientId: msg.id,
-        activeReqId: msg.id,
-        origPrompt: normalizedPrompt,
-        stepsBefore: stepCount(brainDir, sid),
-        retries: 0,
-        stashed401: false,
-        lastAuthChunk: null,
-        fatalError: null,
-        retryTimer: null,
-        settleTimer: null,
-        pendingResponse: null,
-      });
-      promptSession.set(msg.id, sid);
-      if (sid) {
-        sessions.add(sid);
-        onSessionActive?.(sid);
+      const rawPrompt = msg.params?.prompt;
+      const isCompact = isCompactPrompt(rawPrompt);
+
+      if (
+        sid &&
+        sessions.has(sid) &&
+        Array.isArray(rawPrompt) &&
+        rawPrompt.length >= 2 &&
+        rawPrompt[0]?.type === 'text'
+      ) {
+        const extracted = extractSystemInstructions(rawPrompt[0].text);
+        if (extracted !== undefined) {
+          instructionStore?.set(sid, extracted);
+          const strippedRaw = rawPrompt.slice(1);
+          const resumeParams = repointBridgeMcpServers(
+            {
+              params: {
+                sessionId: sid,
+                cwd: sessionCwds.get(sid),
+                mcpServers: sessionMcpServers.get(sid) ?? [],
+                _meta: withSystemPrompt(undefined, extracted),
+              },
+            },
+            stableHostFile,
+          ).params;
+          sendInternalRequest('session/resume', resumeParams, (resp) => {
+            if (resp.error) {
+              log(\`session/resume с systemPrompt не удался, отправляем инструкции в промпте: \${JSON.stringify(resp.error)}\`);
+              const fallbackPrompt = normalizePrompt(rawPrompt, sessionCwds.get(sid), log);
+              startTurnAndSendPrompt(msg, sid, fallbackPrompt, isCompact);
+            } else {
+              log(\`сессия \${sid}: <system_instructions> перенесены в _meta.antigravity.systemPrompt.append\`);
+              const strippedNormalized = normalizePrompt(strippedRaw, sessionCwds.get(sid), log);
+              startTurnAndSendPrompt(msg, sid, strippedNormalized, isCompact);
+            }
+          });
+          return;
+        }
       }
+
+      const normalizedPrompt = normalizePrompt(rawPrompt, sessionCwds.get(sid), log);
+      startTurnAndSendPrompt(msg, sid, normalizedPrompt, isCompact);
+      return;
     }
+
     if (msg.method === undefined && asks.has(msg.id)) {
       asks.get(msg.id)(msg);
       asks.delete(msg.id);
       return;
     }
+
     if (msg.method === 'session/cancel') {
+      if (typeof sid === 'string') cancelledSessions.add(sid);
       if (holds.has(sid)) {
         release(sid, 'отмена клиентом', { stopReason: 'cancelled' });
       } else {
@@ -480,6 +805,14 @@ export function startProxy(opts) {
       }
     }
     toAgent(msg);
+  }
+
+  createInterface({ input }).on('line', (line) => {
+    if (internalBlocked > 0) {
+      clientQueue.push(line);
+      return;
+    }
+    handleClientLine(line);
   });
 
   async function onHook({ conversationId, toolCall, danger }) {
