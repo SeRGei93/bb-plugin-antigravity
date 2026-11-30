@@ -5,6 +5,36 @@ import { createServer } from 'node:http';
 
 const SKIP_REQ_HEADERS = new Set(['host', 'connection', 'content-length', 'transfer-encoding']);
 const SKIP_RES_HEADERS = new Set(['connection', 'keep-alive', 'content-encoding', 'content-length', 'transfer-encoding']);
+const RELOAD_RETRY_DELAYS_MS = [250, 400, 700, 1200];
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function fetchRelayWithReloadRetry(relayUrl, init, log) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= RELOAD_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      const res = await fetch(relayUrl, init);
+      // Во время горячего обновления плагина на BB-сервере роут /relay на ~100-300 мс отвечает 503 ("plugin is not running").
+      if ((res.status === 502 || res.status === 503) && attempt < RELOAD_RETRY_DELAYS_MS.length) {
+        const cloneText = await res.clone().text().catch(() => '');
+        if (/plugin.*not running|reloading|unavailable|bad gateway/i.test(cloneText) || res.status === 503) {
+          log?.(\`серверный /relay перезагружается (HTTP \${res.status}), повтор #\${attempt + 1}\`);
+          await sleep(RELOAD_RETRY_DELAYS_MS[attempt]);
+          continue;
+        }
+      }
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < RELOAD_RETRY_DELAYS_MS.length) {
+        await sleep(RELOAD_RETRY_DELAYS_MS[attempt]);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr ?? new Error('relay fetch failed');
+}
 
 export function startLocalCloudCodeRelay({ relayUrl, hubToken, getSessionKey, log }) {
   if (!relayUrl || !hubToken) return Promise.resolve(null);
@@ -29,11 +59,15 @@ export function startLocalCloudCodeRelay({ relayUrl, hubToken, getSessionKey, lo
           if (typeof val === 'string') headers[key] = val;
         }
 
-        const upstream = await fetch(relayUrl, {
-          method: 'POST',
-          headers,
-          body: body.length > 0 ? body : undefined,
-        });
+        const upstream = await fetchRelayWithReloadRetry(
+          relayUrl,
+          {
+            method: 'POST',
+            headers,
+            body: body.length > 0 ? body : undefined,
+          },
+          log,
+        );
 
         const outHeaders = {};
         upstream.headers.forEach((v, k) => {
