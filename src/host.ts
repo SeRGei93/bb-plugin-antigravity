@@ -46,7 +46,13 @@ import {
   createAntigravityDialect,
   onToolUpdate,
 } from "./dialect.js";
-import { inspectHooks, reconcileHooks, removeManagedHooks } from "./hooks.js";
+import {
+  inspectHooks,
+  isElectronNodeRuntime,
+  reconcileHooks,
+  removeManagedHooks,
+} from "./hooks.js";
+export { isElectronNodeRuntime };
 import {
   AGY_LOGIN_COMMAND,
   MINIMUM_SUPPORTED_AGY_VERSION,
@@ -550,16 +556,18 @@ function ensureHooksForSession(
   settings: AntigravityBridgeSettings,
   runtime: RuntimePaths,
   homeDir: string,
+  electronRunAsNode: boolean,
 ): void {
   if (!settings.useProxy) return;
   if (!settings.autoInstallSubagentHook && !settings.autoInstallClaudeHooksBridge) return;
   const hooksPath = join(homeDir, ".gemini", "config", "hooks.json");
-  const fingerprint = `${hooksPath}:${runtime.runtimeDir}:${settings.autoInstallSubagentHook}:${settings.autoInstallClaudeHooksBridge}`;
+  const fingerprint = `${hooksPath}:${runtime.runtimeDir}:${settings.autoInstallSubagentHook}:${settings.autoInstallClaudeHooksBridge}:${electronRunAsNode}`;
   if (lastHooksFingerprint === fingerprint) return;
   try {
     reconcileHooks({
       hooksPath,
       runtime,
+      electronRunAsNode,
       enableSubagentHook: settings.autoInstallSubagentHook,
       enableClaudeHooksBridge: settings.autoInstallClaudeHooksBridge,
     });
@@ -574,6 +582,7 @@ export async function rewriteBridgeRequestLine(
   options?: {
     dataDir?: string | null;
     homeDir?: string;
+    isElectronRuntime?: boolean;
     resolveExecutable?: (explicit?: string) => Promise<string | null>;
   },
 ): Promise<string> {
@@ -725,8 +734,9 @@ export async function rewriteBridgeRequestLine(
     return applyProviderOptions(providerOptions);
   }
 
+  const electronRuntime = options?.isElectronRuntime ?? isElectronNodeRuntime();
   const runtime = ensureRuntime(effectiveDataDir);
-  ensureHooksForSession(settings, runtime, home);
+  ensureHooksForSession(settings, runtime, home, electronRuntime);
 
   const instructionsDir = effectiveDataDir
     ? join(resolve(effectiveDataDir), "instructions")
@@ -758,6 +768,7 @@ export async function rewriteBridgeRequestLine(
 
   const proxyEnv: Record<string, string> = {
     ...baseEnv,
+    ...(electronRuntime ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
     AGY_APP_DATA_DIR: appDataDir,
     AGY_PROXY_STATE_DIR: instructionsDir,
     ...(stableHostCopy ? { AGY_PROXY_STABLE_HOST_FILE: stableHostCopy } : {}),
@@ -1014,6 +1025,7 @@ export default experimental_defineHostEntry({
       const runtime = ensureRuntime(context.experimental_paths.dataDir);
       return reconcileHooks({
         runtime,
+        electronRunAsNode: isElectronNodeRuntime(),
         enableSubagentHook: input.subagentHook,
         enableClaudeHooksBridge: input.claudeHooksBridge,
         force: input.force,

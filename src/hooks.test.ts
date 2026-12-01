@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   CLAUDE_BRIDGE_HOOK_KEY,
   SUBAGENT_HOOK_KEY,
+  buildHookCommand,
   inspectHooks,
   reconcileHooks,
   removeManagedHooks,
@@ -148,5 +149,120 @@ exit 0
       encoding: "utf8",
     });
     expect(JSON.parse(allowRun.stdout)).toEqual({ decision: "ask" });
+  });
+
+  it("buildHookCommand добавляет ELECTRON_RUN_AS_NODE=1 только на POSIX при electronRunAsNode", () => {
+    expect(
+      buildHookCommand("/Applications/bb.app/Contents/MacOS/bb", "/tmp/hook.mjs", {
+        electronRunAsNode: true,
+        platform: "darwin",
+      }),
+    ).toBe("ELECTRON_RUN_AS_NODE=1 /Applications/bb.app/Contents/MacOS/bb /tmp/hook.mjs");
+
+    expect(
+      buildHookCommand("C:/Program Files/bb/bb.exe", "C:/tmp/hook.mjs", {
+        electronRunAsNode: true,
+        platform: "win32",
+      }),
+    ).toBe('"C:/Program Files/bb/bb.exe" C:/tmp/hook.mjs');
+
+    expect(
+      buildHookCommand("/usr/local/bin/node", "/tmp/hook.mjs", {
+        electronRunAsNode: false,
+        platform: "darwin",
+      }),
+    ).toBe("/usr/local/bin/node /tmp/hook.mjs");
+  });
+
+  it("reconcileHooks автоматически обновляет управляемые Electron-хуки без ELECTRON_RUN_AS_NODE=1, не трогая external", () => {
+    const dir = makeTmp();
+    const runtime = materializeRuntime(join(dir, "runtime"));
+    const hooksPath = join(dir, ".gemini", "config", "hooks.json");
+    const externalScript = join(dir, "external-guard.mjs");
+    writeFileSync(externalScript, "// external\n", "utf8");
+
+    mkdirSync(join(dir, ".gemini", "config"), { recursive: true });
+    writeFileSync(
+      hooksPath,
+      JSON.stringify(
+        {
+          [SUBAGENT_HOOK_KEY]: {
+            PreToolUse: [
+              {
+                matcher: "run_command",
+                hooks: [
+                  {
+                    type: "command",
+                    command: `/Applications/bb.app/Contents/MacOS/bb ${runtime.permissionHookScript}`,
+                    timeout: 900,
+                  },
+                ],
+              },
+            ],
+          },
+          [CLAUDE_BRIDGE_HOOK_KEY]: {
+            PreToolUse: [
+              {
+                matcher: "run_command|edit_file|write_file",
+                hooks: [
+                  {
+                    type: "command",
+                    command: `node ${externalScript}`,
+                    timeout: 15,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const upgraded = reconcileHooks({
+      hooksPath,
+      nodeExecPath: "/Applications/bb.app/Contents/MacOS/bb",
+      electronRunAsNode: true,
+      platform: "darwin",
+      runtime,
+      enableSubagentHook: true,
+      enableClaudeHooksBridge: true,
+      force: false,
+    });
+    expect(upgraded.changed).toBe(true);
+    expect(upgraded.subagentHook).toBe("installed");
+    expect(upgraded.claudeHooksBridge).toBe("external");
+
+    const doc = JSON.parse(readFileSync(hooksPath, "utf8")) as Record<string, any>;
+    expect(doc[SUBAGENT_HOOK_KEY].PreToolUse[0].hooks[0].command).toBe(
+      `ELECTRON_RUN_AS_NODE=1 /Applications/bb.app/Contents/MacOS/bb ${runtime.permissionHookScript}`,
+    );
+    expect(doc[CLAUDE_BRIDGE_HOOK_KEY].PreToolUse[0].hooks[0].command).toBe(
+      `node ${externalScript}`,
+    );
+
+    expect(inspectHooks({ hooksPath, runtime })).toEqual({
+      hooksPath,
+      subagentHook: "installed",
+      claudeHooksBridge: "external",
+    });
+
+    const idempotent = reconcileHooks({
+      hooksPath,
+      nodeExecPath: "/Applications/bb.app/Contents/MacOS/bb",
+      electronRunAsNode: true,
+      platform: "darwin",
+      runtime,
+      enableSubagentHook: true,
+      enableClaudeHooksBridge: true,
+      force: false,
+    });
+    expect(idempotent.changed).toBe(false);
+
+    const removed = removeManagedHooks({ hooksPath, runtime });
+    expect(removed.subagentHook).toBe("missing");
+    expect(removed.claudeHooksBridge).toBe("external");
   });
 });

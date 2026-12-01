@@ -368,6 +368,24 @@ export default async function plugin(bb: BbPluginApi) {
     invalidateThreadTarget(thread.id);
   });
 
+  const buildBridgeSettings = (promptMode?: string): AntigravityBridgeSettings => {
+    const configuredMode = antigravityBridgeSettingsSchema.shape.defaultSessionMode
+      .catch("auto")
+      .parse(currentSettings.defaultSessionMode);
+    return {
+      agyExecutable: currentSettings.agyExecutable,
+      useProxy: currentSettings.useProxy,
+      defaultSessionMode: promptMode === "plan" ? "plan" : configuredMode,
+      idleHoldSec: currentSettings.idleHoldSec,
+      maxHoldSec: currentSettings.maxHoldSec,
+      authRetries: currentSettings.authRetries,
+      autoInstallSubagentHook: currentSettings.autoInstallSubagentHook,
+      autoInstallClaudeHooksBridge: currentSettings.autoInstallClaudeHooksBridge,
+      commandDescriptionsEnabled: currentSettings.commandDescriptionsEnabled,
+      cliSandbox: currentSettings.cliSandbox,
+    };
+  };
+
   const providerReg = bb.providers.register({
     id: ANTIGRAVITY_PROVIDER_ID,
     displayName: "Antigravity",
@@ -400,10 +418,15 @@ export default async function plugin(bb: BbPluginApi) {
       acpDialect: ANTIGRAVITY_DIALECT_ID,
       acpLaunchSpec: {
         displayName: "Antigravity",
-        command: "agy",
-        args: ["acp", "--disable-telemetry"],
+        command: currentSettings.agyExecutable.trim() || "agy",
+        args: [
+          "acp",
+          "--disable-telemetry",
+          ...(currentSettings.cliSandbox ? ["--sandbox"] : []),
+        ],
         env: {},
       },
+      antigravitySettings: buildBridgeSettings(),
     },
     maintenance: {
       health: true,
@@ -443,21 +466,6 @@ export default async function plugin(bb: BbPluginApi) {
       ],
     },
     deriveProviderOptions(ctx) {
-      const configuredMode = antigravityBridgeSettingsSchema.shape.defaultSessionMode
-        .catch("auto")
-        .parse(currentSettings.defaultSessionMode);
-      const bridgeSettings: AntigravityBridgeSettings = {
-        agyExecutable: currentSettings.agyExecutable,
-        useProxy: currentSettings.useProxy,
-        defaultSessionMode: ctx.promptMode === "plan" ? "plan" : configuredMode,
-        idleHoldSec: currentSettings.idleHoldSec,
-        maxHoldSec: currentSettings.maxHoldSec,
-        authRetries: currentSettings.authRetries,
-        autoInstallSubagentHook: currentSettings.autoInstallSubagentHook,
-        autoInstallClaudeHooksBridge: currentSettings.autoInstallClaudeHooksBridge,
-        commandDescriptionsEnabled: currentSettings.commandDescriptionsEnabled,
-        cliSandbox: currentSettings.cliSandbox,
-      };
       return {
         acpDialect: ANTIGRAVITY_DIALECT_ID,
         acpLaunchSpec: {
@@ -471,7 +479,7 @@ export default async function plugin(bb: BbPluginApi) {
           ],
           env: {},
         },
-        antigravitySettings: bridgeSettings,
+        antigravitySettings: buildBridgeSettings(ctx.promptMode),
       };
     },
   });

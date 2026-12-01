@@ -11,12 +11,31 @@ export function defaultHooksPath(home = homedir()): string {
   return join(home, ".gemini", "config", "hooks.json");
 }
 
+export function isElectronNodeRuntime(
+  versions: NodeJS.ProcessVersions = process.versions,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return (
+    Boolean((versions as Record<string, string | undefined>)["electron"]) ||
+    env["ELECTRON_RUN_AS_NODE"] === "1"
+  );
+}
+
 function quoteShellArg(arg: string): string {
   return /[\s"'\\]/.test(arg) ? `"${arg.replace(/(["\\])/g, "\\$1")}"` : arg;
 }
 
-export function buildHookCommand(nodeExecPath: string, scriptPath: string): string {
-  return `${quoteShellArg(nodeExecPath)} ${quoteShellArg(scriptPath)}`;
+export function buildHookCommand(
+  nodeExecPath: string,
+  scriptPath: string,
+  options?: { electronRunAsNode?: boolean; platform?: NodeJS.Platform },
+): string {
+  const base = `${quoteShellArg(nodeExecPath)} ${quoteShellArg(scriptPath)}`;
+  const platform = options?.platform ?? process.platform;
+  if (options?.electronRunAsNode && platform !== "win32") {
+    return `ELECTRON_RUN_AS_NODE=1 ${base}`;
+  }
+  return base;
 }
 
 function extractScriptFromCommand(command: string): string | null {
@@ -107,9 +126,25 @@ export function inspectHooks(args: {
   };
 }
 
+function needsElectronPrefixUpgrade(
+  entry: unknown,
+  expectedScriptPath: string,
+  electronRunAsNode: boolean,
+  platform: NodeJS.Platform,
+): boolean {
+  if (!electronRunAsNode || platform === "win32") return false;
+  const cmd = readCommandFromGroup(entry);
+  if (!cmd) return false;
+  const scriptPath = extractScriptFromCommand(cmd);
+  if (scriptPath !== expectedScriptPath) return false;
+  return !cmd.startsWith("ELECTRON_RUN_AS_NODE=1 ");
+}
+
 export function reconcileHooks(args: {
   hooksPath?: string;
   nodeExecPath?: string;
+  electronRunAsNode?: boolean;
+  platform?: NodeJS.Platform;
   runtime: RuntimePaths;
   enableSubagentHook: boolean;
   enableClaudeHooksBridge: boolean;
@@ -117,6 +152,9 @@ export function reconcileHooks(args: {
 }): HooksActionOutput {
   const hooksPath = args.hooksPath ?? defaultHooksPath();
   const nodeExec = args.nodeExecPath ?? process.execPath;
+  const platform = args.platform ?? process.platform;
+  const electronRunAsNode =
+    args.electronRunAsNode ?? (args.nodeExecPath === undefined && isElectronNodeRuntime());
   const doc = readHooksDocument(hooksPath);
   const before = JSON.stringify(doc);
 
@@ -125,7 +163,18 @@ export function reconcileHooks(args: {
     args.runtime.permissionHookScript,
     args.runtime.runtimeDir,
   );
-  if (args.enableSubagentHook && (args.force === true || subagentState === "missing")) {
+  if (
+    args.enableSubagentHook &&
+    (args.force === true ||
+      subagentState === "missing" ||
+      (subagentState === "installed" &&
+        needsElectronPrefixUpgrade(
+          doc[SUBAGENT_HOOK_KEY],
+          args.runtime.permissionHookScript,
+          electronRunAsNode,
+          platform,
+        )))
+  ) {
     doc[SUBAGENT_HOOK_KEY] = {
       PreToolUse: [
         {
@@ -133,7 +182,10 @@ export function reconcileHooks(args: {
           hooks: [
             {
               type: "command",
-              command: buildHookCommand(nodeExec, args.runtime.permissionHookScript),
+              command: buildHookCommand(nodeExec, args.runtime.permissionHookScript, {
+                electronRunAsNode,
+                platform,
+              }),
               timeout: 900,
             },
           ],
@@ -147,7 +199,18 @@ export function reconcileHooks(args: {
     args.runtime.claudeHooksBridgeScript,
     args.runtime.runtimeDir,
   );
-  if (args.enableClaudeHooksBridge && (args.force === true || claudeState === "missing")) {
+  if (
+    args.enableClaudeHooksBridge &&
+    (args.force === true ||
+      claudeState === "missing" ||
+      (claudeState === "installed" &&
+        needsElectronPrefixUpgrade(
+          doc[CLAUDE_BRIDGE_HOOK_KEY],
+          args.runtime.claudeHooksBridgeScript,
+          electronRunAsNode,
+          platform,
+        )))
+  ) {
     doc[CLAUDE_BRIDGE_HOOK_KEY] = {
       PreToolUse: [
         {
@@ -155,7 +218,10 @@ export function reconcileHooks(args: {
           hooks: [
             {
               type: "command",
-              command: buildHookCommand(nodeExec, args.runtime.claudeHooksBridgeScript),
+              command: buildHookCommand(nodeExec, args.runtime.claudeHooksBridgeScript, {
+                electronRunAsNode,
+                platform,
+              }),
               timeout: 15,
             },
           ],

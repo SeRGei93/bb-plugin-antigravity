@@ -228,6 +228,76 @@ describe("Antigravity Provider Bridge & Conformance", () => {
     );
   });
 
+  it("передаёт ELECTRON_RUN_AS_NODE=1 только в Electron runtime для thread/start и model/list", async () => {
+    const dataDir = join(tempRoot, "data-electron");
+    const homeDir = join(tempRoot, "home-electron");
+
+    const antigravitySettings = {
+      useProxy: true,
+      autoInstallSubagentHook: false,
+      autoInstallClaudeHooksBridge: false,
+    };
+
+    const makeRequest = (method: "thread/start" | "model/list") =>
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: method,
+        method,
+        params:
+          method === "thread/start"
+            ? {
+                cwd: workspaceDir,
+                options: {
+                  permissionMode: "accept-edits",
+                  providerOptions: { antigravitySettings },
+                },
+              }
+            : {
+                cwd: workspaceDir,
+                providerOptions: { antigravitySettings },
+              },
+      });
+
+    const extractLaunchEnv = (
+      method: "thread/start" | "model/list",
+      raw: string,
+    ): Record<string, string> => {
+      const parsed = JSON.parse(raw) as {
+        params: {
+          options?: { providerOptions: { acpLaunchSpec: { env: Record<string, string> } } };
+          providerOptions?: { acpLaunchSpec: { env: Record<string, string> } };
+        };
+      };
+      return method === "thread/start"
+        ? parsed.params.options!.providerOptions.acpLaunchSpec.env
+        : parsed.params.providerOptions!.acpLaunchSpec.env;
+    };
+
+    for (const method of ["thread/start", "model/list"] as const) {
+      const electronEnv = extractLaunchEnv(
+        method,
+        await rewriteBridgeRequestLine(makeRequest(method), {
+          dataDir,
+          homeDir,
+          isElectronRuntime: true,
+          resolveExecutable: async () => "/usr/local/bin/agy",
+        }),
+      );
+      expect(electronEnv["ELECTRON_RUN_AS_NODE"]).toBe("1");
+
+      const nodeEnv = extractLaunchEnv(
+        method,
+        await rewriteBridgeRequestLine(makeRequest(method), {
+          dataDir,
+          homeDir,
+          isElectronRuntime: false,
+          resolveExecutable: async () => "/usr/local/bin/agy",
+        }),
+      );
+      expect(nodeEnv["ELECTRON_RUN_AS_NODE"]).toBeUndefined();
+    }
+  });
+
   it("проходит канонический набор проверок runBridgeConformance через реальный прокси", async () => {
     const fakeAgy = join(tempRoot, "fake-agy.mjs");
     writeFileSync(fakeAgy, SCRIPTED_AGY_AGENT, "utf8");
